@@ -1,0 +1,324 @@
+//! RFC 7515 JWS Compact Serialization: strict parsing, verification, and signing.
+//!
+//! Enforces exactly three canonical unpadded base64url segments, bounded token
+//! size, duplicate-key rejection, explicit algorithm allow-listing (always
+//! rejecting `"alg": "none"`), and refusal of unsupported `"crit"` or `"b64": false`.
+
+/// Maximum compact JWS / JWT token length accepted, in bytes (64 KiB).
+pub const MAX_TOKEN: u64 = 65536
+
+/// Protected JWS header members understood by this package.
+pub type Header: key + send {
+    alg: jwk.Alg,
+    kid: Option[String],
+    typ: Option[String],
+    cty: Option[String],
+}
+
+/// A verified JWS compact token: protected header and raw payload bytes.
+pub type Jws: key + send {
+    header: Header,
+    payload: Bytes,
+}
+
+type HeaderSeen {
+    alg: Option[String],
+    kid: Option[String],
+    typ: Option[String],
+    cty: Option[String],
+    crit: bool,
+    unencoded: bool,
+    dup: bool,
+    names: std.set.Set[String],
+}
+
+fn read_header_seen(s: String, mut c: std.json.Cursor) -> Result[HeaderSeen, std.json.Error] {
+    let seed = HeaderSeen(
+        alg: None,
+        kid: None,
+        typ: None,
+        cty: None,
+        crit: false,
+        unencoded: false,
+        dup: false,
+        names: std.set.new(),
+    )
+    std.json.record_of(
+        s,
+        mut c,
+        take seed,
+        fn(
+            key: String,
+            input: String,
+            mut v: std.json.Cursor,
+            mut h: HeaderSeen,
+        ) -> Result[(), std.json.Error] {
+            if !std.set.insert(mut h.names, clone(key)) {
+                h.dup = true
+            }
+            if key == "alg" {
+                h.alg = Some(jwk.read_text(input, mut v)?)
+            } else if key == "kid" {
+                h.kid = Some(jwk.read_text(input, mut v)?)
+            } else if key == "typ" {
+                h.typ = Some(jwk.read_text(input, mut v)?)
+            } else if key == "cty" {
+                h.cty = Some(jwk.read_text(input, mut v)?)
+            } else if key == "crit" {
+                h.crit = true
+                std.json.skip_value(input, mut v)?
+            } else if key == "b64" {
+                let b64 = std.json.read_bool(input, mut v)?
+                h.unencoded = !b64
+            } else {
+                std.json.skip_value(input, mut v)?
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Parses and validates a JWS protected header JSON object.
+///
+/// Rejects non-objects, duplicate keys, missing `"alg"`, `"alg": "none"` or
+/// unknown algorithms, any `"crit"` header extension (RFC 7515 section 4.1.11),
+/// and `"b64": false` (RFC 7797).
+pub fn parse_header(header_json: String) -> Result[Header, jwk.Error] {
+    let seen = jwk.decode_object(header_json, read_header_seen)?
+    let HeaderSeen(
+        alg: name,
+        kid: kid,
+        typ: typ,
+        cty: cty,
+        crit: crit,
+        unencoded: unencoded,
+        dup: dup,
+        names: _,
+    ) = take seen
+    if dup {
+        return Error(jwk.Malformed(jwk.Duplicate))
+    }
+    if crit || unencoded {
+        return Error(jwk.UnsupportedCrit)
+    }
+    let Some(spelled) = view name else {
+        return Error(jwk.Malformed(jwk.MissingAlg))
+    }
+    let Some(alg) = jwk.parse_alg(spelled) else {
+        return Error(jwk.UnsupportedAlg)
+    }
+    Ok(Header(alg: alg, kid: take kid, typ: take typ, cty: take cty))
+}
+
+fn decode_segment(token: String, lo: u64, hi: u64) -> Result[Bytes, jwk.Error] {
+    let mut b: Bytes = list.new()
+    if !std.base64.decode_url(mut b, string.as_bytes(string.slice(token, lo, hi)), false) {
+        return Error(jwk.Malformed(jwk.Encoding))
+    }
+    Ok(take b)
+}
+
+pkg fn decode_utf8(take b: Bytes) -> Result[String, jwk.Error] noalloc {
+    match string.from_utf8(take b) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(jwk.Malformed(jwk.Utf8)),
+    }
+}
+
+pkg type Compact {
+    header: Header,
+    signed_end: u64,
+    payload: Bytes,
+    signature: Bytes,
+}
+
+pkg fn split_compact(token: String) -> Result[Compact, jwk.Error] {
+    let b = string.as_bytes(token)
+    let n = list.len(b)
+    if n > MAX_TOKEN {
+        return Error(jwk.Malformed(jwk.Size))
+    }
+    let Some(d1) = list.find_byte(b, 0, n, b'.') else {
+        return Error(jwk.Malformed(jwk.Segments))
+    }
+    let Some(d2) = list.find_byte(b, d1 + 1, n, b'.') else {
+        return Error(jwk.Malformed(jwk.Segments))
+    }
+    if list.find_byte(b, d2 + 1, n, b'.') != None {
+        return Error(jwk.Malformed(jwk.Segments))
+    }
+    let header_text = decode_utf8(decode_segment(token, 0, d1)?)?
+    let header = parse_header(header_text)?
+    let payload = decode_segment(token, d1 + 1, d2)?
+    let signature = decode_segment(token, d2 + 1, n)?
+    Ok(Compact(
+        header: take header,
+        signed_end: d2,
+        payload: take payload,
+        signature: take signature,
+    ))
+}
+
+pkg fn allowed_compact(token: String, accept: jwk.Allow) -> Result[Compact, jwk.Error] {
+    let parts = split_compact(token)?
+    if !jwk.allows(accept, parts.header.alg) {
+        return Error(jwk.UnsupportedAlg)
+    }
+    Ok(take parts)
+}
+
+pkg fn finish_jws(take parts: Compact, good: bool) -> Result[Jws, jwk.Error] noalloc {
+    if !good {
+        return Error(jwk.BadSignature)
+    }
+    let Compact(header: header, signed_end: _, payload: payload, signature: _) = take parts
+    Ok(Jws(header: take header, payload: take payload))
+}
+
+/// Parses and returns the protected header of a compact JWS/JWT without
+/// verifying its signature.
+///
+/// The returned header is **unauthenticated**; use it only to inspect metadata
+/// such as `kid` before calling a `verify_*` function.
+pub fn peek_header(token: String) -> Result[Header, jwk.Error] {
+    let parts = split_compact(token)?
+    let Compact(header: header, signed_end: _, payload: _, signature: _) = take parts
+    Ok(take header)
+}
+
+/// Verifies a compact JWS using a single `jwk.HmacKey` in constant time.
+pub fn verify_hmac(token: String, accept: jwk.Allow, key: jwk.HmacKey) -> Result[Jws, jwk.Error] {
+    let parts = allowed_compact(token, accept)?
+    let input = list.slice(string.as_bytes(token), 0, parts.signed_end)
+    let good = jwk.verify_hmac_bytes(key, parts.header.alg, input, parts.signature)?
+    finish_jws(take parts, good)
+}
+
+/// Verifies a compact JWS using a single `jwk.PublicKey`.
+pub fn verify_public(
+    token: String,
+    accept: jwk.Allow,
+    key: jwk.PublicKey,
+) -> Result[Jws, jwk.Error] {
+    let parts = allowed_compact(token, accept)?
+    let input = list.slice(string.as_bytes(token), 0, parts.signed_end)
+    let good = jwk.verify_public_bytes(key, parts.header.alg, input, parts.signature)?
+    finish_jws(take parts, good)
+}
+
+/// Verifies a compact JWS using a caller-supplied verification hook.
+///
+/// The header is strictly parsed and checked against `accept` before `verifier`
+/// is invoked with `(header, signing_input_bytes, decoded_signature_bytes)`.
+pub fn verify_with(
+    token: String,
+    accept: jwk.Allow,
+    verifier: scoped fn(Header, Bytes, Bytes) -> Result[bool, jwk.Error],
+) -> Result[Jws, jwk.Error] {
+    let parts = allowed_compact(token, accept)?
+    let input = list.slice(string.as_bytes(token), 0, parts.signed_end)
+    let good = verifier(parts.header, input, parts.signature)?
+    finish_jws(take parts, good)
+}
+
+fn encoded_len(n: u64) -> u64 noalloc {
+    n + (n + 2) / 3
+}
+
+pkg fn minimum_signature_len(alg: jwk.Alg) -> u64 noalloc {
+    match alg {
+        jwk.Hs256 => 32,
+        jwk.Hs384 => 48,
+        jwk.Hs512 => 64,
+        jwk.EdDsa | jwk.Es256 => 64,
+        jwk.Es384 => 96,
+        jwk.Rs256 | jwk.Ps256 => 256,
+    }
+}
+
+pkg fn check_token_size(
+    header_len: u64,
+    payload_len: u64,
+    sig_len: u64,
+) -> Result[(), jwk.Error] noalloc {
+    if header_len > MAX_TOKEN
+        || payload_len > MAX_TOKEN
+        || encoded_len(header_len) + encoded_len(payload_len) + encoded_len(sig_len) + 2
+            > MAX_TOKEN {
+        return Error(jwk.Malformed(jwk.Size))
+    }
+    Ok(())
+}
+
+fn push_signed_token(
+    alg: jwk.Alg,
+    mut out: String,
+    from: u64,
+    header_json: String,
+    payload: Bytes,
+    signer: scoped fn(jwk.Alg, Bytes) -> Result[Bytes, jwk.Error],
+) -> Result[(), jwk.Error] {
+    std.base64.encode_url(mut out, string.as_bytes(header_json), false)
+    string.push(mut out, ".")
+    std.base64.encode_url(mut out, payload, false)
+    let sig = signer(alg, string.as_bytes(string.slice(out, from, string.byte_len(out))))?
+    check_token_size(string.byte_len(header_json), list.len(payload), list.len(sig))?
+    string.push(mut out, ".")
+    std.base64.encode_url(mut out, sig, false)
+    Ok(())
+}
+
+/// Signs `payload` under `header_json` using a caller-supplied signing hook and
+/// appends the compact JWS token to `out`.
+///
+/// The protected header must parse strictly and declare `"alg"` equal to `alg`.
+/// On error, `out` is truncated back to its entry length.
+pub fn sign_with(
+    alg: jwk.Alg,
+    mut out: String,
+    header_json: String,
+    payload: Bytes,
+    signer: scoped fn(jwk.Alg, Bytes) -> Result[Bytes, jwk.Error],
+) -> Result[(), jwk.Error] {
+    let header_len = string.byte_len(header_json)
+    let payload_len = list.len(payload)
+    let minimum = minimum_signature_len(alg)
+    check_token_size(header_len, payload_len, minimum)?
+    let parsed = parse_header(header_json)?
+    if parsed.alg != alg {
+        return Error(jwk.WrongKey)
+    }
+    let from = string.byte_len(out)
+    string.reserve(
+        mut out,
+        encoded_len(header_len) + encoded_len(payload_len) + encoded_len(minimum) + 2,
+    )
+    if let Error(e) = push_signed_token(alg, mut out, from, header_json, payload, signer) {
+        string.truncate(mut out, from)
+        return Error(e)
+    }
+    Ok(())
+}
+
+/// Signs `payload` under `header_json` with HMAC (`Hs256`, `Hs384`, or `Hs512`)
+/// and appends the compact JWS token to `out`.
+///
+/// Enforces RFC 7518 section 3.2 minimum key lengths and leaves `out` unchanged
+/// on error.
+pub fn sign_hmac(
+    key: jwk.HmacKey,
+    alg: jwk.Alg,
+    mut out: String,
+    header_json: String,
+    payload: Bytes,
+) -> Result[(), jwk.Error] {
+    sign_with(
+        alg,
+        mut out,
+        header_json,
+        payload,
+        fn(a: jwk.Alg, input: Bytes) -> Result[Bytes, jwk.Error] {
+            jwk.sign_hmac_bytes(key, a, input)
+        },
+    )
+}

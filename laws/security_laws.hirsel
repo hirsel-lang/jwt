@@ -1,0 +1,361 @@
+//! Security-attack, parser-strictness, and reviewed decoder corpus laws.
+//!
+//! Covers RFC 8725 JWT Best Current Practices: alg:none bypasses, RS256->HS256
+//! key confusion, family/pin mismatches, malformed base64url & trailing garbage,
+//! signature-before-claims ordering, depth/size limits, and the 16-case reviewed corpus.
+
+fn check_s(ok: bool, msg: String) {
+    if !ok {
+        fail(clone(msg))
+    }
+}
+
+fn err_s[T](take r: Result[T, jwk.Error]) -> Option[jwk.Error] {
+    match take r {
+        Ok(_) => None,
+        Error(e) => Some(e),
+    }
+}
+
+fn b64_s(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    check_s(std.base64.decode_url(mut out, string.as_bytes(s), false), "bad b64")
+    out
+}
+
+fn unhex_s(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    check_s(std.hex.decode(mut out, string.as_bytes(s)), "bad hex")
+    out
+}
+
+const S_A1: String =
+    "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+const S_A1_PAYLOAD: String =
+    "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+
+const S_A1_K: String =
+    "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow"
+
+const S_A2_N: String =
+    "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ"
+
+const S_A2_PEM: String =
+    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAofgWCuLjybRlzo0tZWJj\nNiuSfb4p4fAkd/wWJcyQoTbji9k0l8W26mPddxHmfHQp+Vaw+4qPCJrcS2mJPMEz\nP1Pt0Bm4d4QlL+yRT+SFd2lZS+pCgNMsD1W/YpRPEwOWvG6b32690r2jZ47soMZo\n9wGzjb/7OMg0LOL+bSf63kpaSHSXndS5z5rexMdbBYUsLA9e+KXBdQOS+UTo7WTB\nEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6/I5IhlJH7aGhyxX\nFvUK+DWNmoudF8NAco9/h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXp\noQIDAQAB\n-----END PUBLIC KEY-----\n"
+
+fn forge_hs256(header_json: String, payload_json: String, mac_key: Bytes) -> String {
+    let mut t = string.new()
+    std.base64.encode_url(mut t, string.as_bytes(header_json), false)
+    string.push(mut t, ".")
+    std.base64.encode_url(mut t, string.as_bytes(payload_json), false)
+    let tag = std.hmac.sha256(mac_key, string.as_bytes(t))
+    let mut sig: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut sig, tag, 0, 32)
+    string.push(mut t, ".")
+    std.base64.encode_url(mut t, sig, false)
+    t
+}
+
+@test
+fn alg_none_and_algorithm_confusion_attacks() -> Result[(), ()] {
+    let hk = result.unwrap(jwk.hmac_key(b64_s(S_A1_K)))
+    let all_algs = jwk.allow_many(
+        jwk.Hs256,
+        [jwk.Hs384, jwk.Hs512, jwk.EdDsa, jwk.Es256, jwk.Es384, jwk.Rs256, jwk.Ps256],
+    )
+
+    // 1. alg: "none", "None", "NONE", "" bypass attempts with empty or non-empty signature.
+    for alg_val in ["none", "None", "NONE", "nOnE", ""] {
+        let mut h = string.from("{\"alg\":\"")
+        string.push(mut h, alg_val)
+        string.push(mut h, "\",\"typ\":\"JWT\"}")
+        let mut t = string.new()
+        std.base64.encode_url(mut t, string.as_bytes(h), false)
+        string.push(mut t, ".")
+        string.push(mut t, S_A1_PAYLOAD)
+        string.push(mut t, ".")
+        check_s(jws.verify_hmac(t, all_algs, hk) == Error(jwk.UnsupportedAlg), "alg none empty sig")
+        let forged_none = forge_hs256(h, "{\"exp\":2000}", b64_s(S_A1_K))
+        check_s(
+            jws.verify_hmac(forged_none, all_algs, hk) == Error(jwk.UnsupportedAlg),
+            "alg none signed",
+        )
+    }
+
+    // 2. Classic RS256 -> HS256 key confusion: attacker signs HS256 using RSA SPKI PEM.
+    let rsa_pub = result.unwrap(jwk.rsa_key(b64_s(S_A2_N), b64_s("AQAB")))
+    let confused = forge_hs256(
+        "{\"alg\":\"HS256\"}",
+        "{\"iss\":\"joe\",\"exp\":1300819380}",
+        string.as_bytes(S_A2_PEM),
+    )
+    let both = jwk.allow_many(jwk.Rs256, [jwk.Hs256])
+    check_s(
+        jws.verify_public(confused, both, rsa_pub) == Error(jwk.WrongKey),
+        "RS256->HS256 confusion blocked",
+    )
+
+    // 3. Cross-family & pinned-alg confusion: P-256 vs ES384, RSA pinned RS256 vs PS256, HMAC pinned HS256 vs HS384.
+    let p256_pub = result
+        .unwrap(jwk.p256_key(
+        b64_s("f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU"),
+        b64_s("x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"),
+    ))
+    let fake_es384 = forge_hs256("{\"alg\":\"ES384\"}", "{}", b64_s(S_A1_K))
+    check_s(
+        jws.verify_public(fake_es384, jwk.allow(jwk.Es384), p256_pub) == Error(jwk.WrongKey),
+        "P256 vs ES384",
+    )
+
+    let rsa_pinned = result.unwrap(jwk.public_with_alg(clone(rsa_pub), jwk.Rs256))
+    let fake_ps256 = forge_hs256("{\"alg\":\"PS256\"}", "{}", b64_s(S_A1_K))
+    check_s(
+        jws.verify_public(fake_ps256, jwk.allow(jwk.Ps256), rsa_pinned) == Error(jwk.WrongKey),
+        "pinned RS256 vs PS256",
+    )
+    check_s(
+        err_s(jwk.public_with_alg(take rsa_pub, jwk.Hs256)) == Some(jwk.WrongKey),
+        "cannot pin HS256 on RSA key",
+    )
+
+    let hk_pinned = result.unwrap(jwk.hmac_with_alg(clone(hk), jwk.Hs256))
+    let fake_hs384 = forge_hs256("{\"alg\":\"HS384\"}", "{}", b64_s(S_A1_K))
+    check_s(
+        jws.verify_hmac(fake_hs384, jwk.allow(jwk.Hs384), hk_pinned) == Error(jwk.WrongKey),
+        "pinned HS256 vs HS384",
+    )
+    check_s(
+        err_s(jwk.hmac_with_alg(take hk, jwk.Rs256)) == Some(jwk.WrongKey),
+        "cannot pin RS256 on HMAC key",
+    )
+
+    // 4. Short HMAC keys rejected.
+    check_s(err_s(jwk.hmac_key(b"")) == Some(jwk.KeyTooShort), "0-byte HMAC key")
+    check_s(err_s(jwk.hmac_key(b"secret")) == Some(jwk.KeyTooShort), "6-byte HMAC key")
+    check_s(
+        err_s(jwk.hmac_key(b"0123456789012345678901234567890")) == Some(jwk.KeyTooShort),
+        "31-byte HMAC key",
+    )
+    Ok(())
+}
+
+@test
+fn strict_framing_base64url_and_header_attacks() -> Result[(), ()] {
+    let k_bytes = b64_s(S_A1_K)
+    let hk = result.unwrap(jwk.hmac_key(clone(k_bytes)))
+    let accept = jwk.allow(jwk.Hs256)
+
+    // Missing / extra segments.
+    for seg_bad in [
+        "",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "eyJhbGciOiJIUzI1NiJ9.e30",
+        "eyJhbGciOiJIUzI1NiJ9.e30.abc.def",
+    ] {
+        check_s(
+            jws.verify_hmac(seg_bad, accept, hk) == Error(jwk.Malformed(jwk.Segments)),
+            "bad segments",
+        )
+    }
+    let mut four = string.from(S_A1)
+    string.push(mut four, ".")
+    check_s(jws.verify_hmac(four, accept, hk) == Error(jwk.Malformed(jwk.Segments)), "trailing dot")
+
+    // Padding '=', standard '+'/'/', whitespace/Bearer prefix, trailing garbage, non-zero trailing pad bits.
+    let mut padded_sig = string.from(S_A1)
+    string.push(mut padded_sig, "=")
+    check_s(
+        jws.verify_hmac(padded_sig, accept, hk) == Error(jwk.Malformed(jwk.Encoding)),
+        "sig '=' padding",
+    )
+
+    let mut bearer = string.from("Bearer ")
+    string.push(mut bearer, S_A1)
+    check_s(
+        jws.verify_hmac(bearer, accept, hk) == Error(jwk.Malformed(jwk.Encoding)),
+        "Bearer prefix",
+    )
+
+    let mut newline = string.from(S_A1)
+    string.push(mut newline, "\n")
+    check_s(
+        jws.verify_hmac(newline, accept, hk) == Error(jwk.Malformed(jwk.Encoding)),
+        "trailing newline",
+    )
+
+    let mut bad_pad_bits = string.from(string.slice(S_A1, 0, string.byte_len(S_A1) - 1))
+    string.push(mut bad_pad_bits, "l")
+    check_s(
+        jws.verify_hmac(bad_pad_bits, accept, hk) == Error(jwk.Malformed(jwk.Encoding)),
+        "nonzero pad bits",
+    )
+
+    check_s(
+        jws.verify_hmac(
+            "eyJhbGciOiJIUzI1NiJ9.e30=.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            accept,
+            hk,
+        )
+            == Error(jwk.Malformed(jwk.Encoding)),
+        "payload '=' padding",
+    )
+    check_s(
+        jws.verify_hmac(
+            "eyJhbGciOiJIUzI1NiJ9.ab+c.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            accept,
+            hk,
+        )
+            == Error(jwk.Malformed(jwk.Encoding)),
+        "standard '+' char",
+    )
+
+    // Duplicate header keys, non-object header, missing alg, crit, b64:false.
+    let dup = forge_hs256("{\"alg\":\"HS256\",\"alg\":\"HS256\"}", "{}", k_bytes)
+    check_s(jws.verify_hmac(dup, accept, hk) == Error(jwk.Malformed(jwk.Duplicate)), "dup header")
+
+    let arr = forge_hs256("[\"HS256\"]", "{}", k_bytes)
+    check_s(jws.verify_hmac(arr, accept, hk) == Error(jwk.Malformed(jwk.NotObject)), "array header")
+
+    let no_alg = forge_hs256("{\"typ\":\"JWT\"}", "{}", k_bytes)
+    check_s(
+        jws.verify_hmac(no_alg, accept, hk) == Error(jwk.Malformed(jwk.MissingAlg)),
+        "missing alg",
+    )
+
+    let crit = forge_hs256("{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"exp\":1}", "{}", k_bytes)
+    check_s(jws.verify_hmac(crit, accept, hk) == Error(jwk.UnsupportedCrit), "crit rejected")
+
+    let b64_false = forge_hs256("{\"alg\":\"HS256\",\"b64\":false}", "{}", k_bytes)
+    check_s(
+        jws.verify_hmac(b64_false, accept, hk) == Error(jwk.UnsupportedCrit),
+        "b64:false rejected",
+    )
+
+    // Signature MUST be verified before claims parsing/validation!
+    let bad_sig_expired =
+        "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    check_s(
+        jwt.verify_hmac(bad_sig_expired, claims.options(jwk.Hs256, 999999), hk)
+            == Error(jwk.BadSignature),
+        "bad sig takes precedence over expired claim",
+    )
+    let bad_sig_garbage_payload =
+        "eyJhbGciOiJIUzI1NiJ9.bm90LWpzb24.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    check_s(
+        jwt.verify_hmac(bad_sig_garbage_payload, claims.options(jwk.Hs256, 1000), hk)
+            == Error(jwk.BadSignature),
+        "bad sig takes precedence over invalid claims JSON",
+    )
+    Ok(())
+}
+
+fn nested_array(mut text: String, depth: u64) {
+    for _i in 0u64 .. depth {
+        string.push(mut text, "[")
+    }
+    string.push(mut text, "null")
+    for _i in 0u64 .. depth {
+        string.push(mut text, "]")
+    }
+}
+
+@test
+fn json_depth_and_token_size_limits() -> Result[(), ()] {
+    let hk = result.unwrap(jwk.hmac_key(b64_s(S_A1_K)))
+
+    // Header depth 127 ok, 128 rejected.
+    let mut h127 = string.from("{\"alg\":\"HS256\",\"x\":")
+    nested_array(mut h127, 127)
+    string.push(mut h127, "}")
+    let mut out = string.new()
+    let Ok(_) = jws.sign_hmac(hk, jwk.Hs256, mut out, h127, b"") else {
+        fail("depth 127 should pass")
+    }
+    let mut h128 = string.from("{\"alg\":\"HS256\",\"x\":")
+    nested_array(mut h128, 128)
+    string.push(mut h128, "}")
+    check_s(
+        jws.sign_hmac(hk, jwk.Hs256, mut out, h128, b"") == Error(jwk.Malformed(jwk.Json)),
+        "depth 128 rejected",
+    )
+
+    // Oversized token (> MAX_TOKEN) rejected before work.
+    let mut big = string.from("{\"extra\":\"")
+    string.push_fill(mut big, 'x', 50000)
+    string.push(mut big, "\"}")
+    let mut tok = string.new()
+    check_s(
+        jwt.sign_hmac(hk, jwk.Hs256, mut tok, big) == Error(jwk.Malformed(jwk.Size)),
+        "oversized sign rejected",
+    )
+    let mut huge_tok = string.from("eyJhbGciOiJIUzI1NiJ9.")
+    string.push_fill(mut huge_tok, 'A', 66000)
+    string.push(mut huge_tok, ".AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    check_s(
+        jws.verify_hmac(huge_tok, jwk.allow(jwk.Hs256), hk) == Error(jwk.Malformed(jwk.Size)),
+        "oversized verify rejected",
+    )
+    Ok(())
+}
+
+// Reviewed 16-case JWT decoder corpus (from hirsel core/std/tests/jwt.hirsel).
+const REVIEWED_CORPUS: String =
+    "accepted-rfc7515-a1 accepted 0 65794a30655841694f694a4b563151694c41304b49434a68624763694f694a49557a49314e694a392e65794a7063334d694f694a71623255694c41304b49434a6c654841694f6a457a4d4441344d546b7a4f44417344516f67496d6830644841364c79396c654746746347786c4c6d4e76625339706331397962323930496a7030636e566c66512e64426a66744a655a344356502d6d4239324b3237756862554a55317031725f775731674657464f456a586b\naccepted-signed-claims accepted 0 65794a68624763694f694a49557a49314e694973496e523563434936496b705856434a392e65794a7063334d694f694a6a62334a7764584d694c434a7a645749694f694a6a59584e6c4c5449694c434a6c654841694f6a457a4d4441344d546b304d444173496d35695a6949364d544d774d4467784f544d334f53776961574630496a6f784d7a41774f4445354d44417766512e6d424e5072383248536645666b4244656871304e513172654e793953775672504d5579757330686a714c59\nrefused-alg-hs384 unsupported 0 65794a68624763694f694a49557a4d344e434a392e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b304d4442392e6268685f506d364b4e4b7339584855394f784536424134685958596d616b68783767765437465a513773766d7859566b39344e41746c33464e43395a68786b61\nrefused-alg-none unsupported 0 65794a68624763694f694a756232356c496e302e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b304d4442392e\nrefused-audience-unasked mismatch 0 65794a68624763694f694a49557a49314e694973496e523563434936496b705856434a392e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b304d444173496d46315a434936496d567363325633614756795a534a392e306753357545786f305654337664786a65784e575457536f424e62626f5756554843483969675a56723841\nrefused-claims-array malformed 0 65794a68624763694f694a49557a49314e694973496e523563434936496b705856434a392e577a457a4d4441344d546b304d4442642e5471766b324a6c666646737a55796c4d5756445f6d69366b51307535314a7544385a3376416557526e3159\nrefused-crit unsupported 0 65794a68624763694f694a49557a49314e694973496d4e79615851694f6c73695a586877496c3073496d5634634349364d544d774d4467784f5451774d48302e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b304d4442392e4f692d64445453685338785541794d4c5750454c767778684c64314b55346a514145687955744f31377477\nrefused-expired-at-exp expired 0 65794a68624763694f694a49557a49314e694973496e523563434936496b705856434a392e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b7a4e7a6c392e4d65766262734d64377932594548577844644365567438444b3937417673484666637756396443656d4a55\nrefused-header-not-base64url malformed 0 212121212e65794a7063334d694f694a71623255694c41304b49434a6c654841694f6a457a4d4441344d546b7a4f44417344516f67496d6830644841364c79396c654746746347786c4c6d4e76625339706331397962323930496a7030636e566c66512e64426a66744a655a344356502d6d4239324b3237756862554a55317031725f775731674657464f456a586b\nrefused-header-truncated-json malformed 0 65794a68624763694f672e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b304d4442392e6b5154525075747a317775347459585a65726d41527979574d2d566872593068757a444c766f696e6a5845\nrefused-missing-exp missing 0 65794a68624763694f694a49557a49314e694973496e523563434936496b705856434a392e65794a7063334d694f694a6a62334a7764584d6966512e645267527574534f4e6d4a6c4172587134367a6d644444734f59534c32706a33744478376b4c586d793777\nrefused-not-text not-text 0 fffe2e65794a7063334d694f694a71623255694c41304b49434a6c654841694f6a457a4d4441344d546b7a4f44417344516f67496d6830644841364c79396c654746746347786c4c6d4e76625339706331397962323930496a7030636e566c66512e64426a66744a655a344356502d6d4239324b3237756862554a55317031725f775731674657464f456a586b\nrefused-not-yet-valid-nbf not-yet-valid 0 65794a68624763694f694a49557a49314e694973496e523563434936496b705856434a392e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b304d444173496d35695a6949364d544d774d4467784f544d344d48302e535a615275626267585f4d643549674a5138614e70635358484b6d70454c32347746483375724d4f6a6930\nrefused-signature-flipped bad-signature 0 65794a30655841694f694a4b563151694c41304b49434a68624763694f694a49557a49314e694a392e65794a7063334d694f694a71623255694c41304b49434a6c654841694f6a457a4d4441344d546b7a4f44417344516f67496d6830644841364c79396c654746746347786c4c6d4e76625339706331397962323930496a7030636e566c66512e65426a66744a655a344356502d6d4239324b3237756862554a55317031725f775731674657464f456a586b\nrefused-signature-other-key bad-signature 0 65794a68624763694f694a49557a49314e694973496e523563434936496b705856434a392e65794a7063334d694f694a6a62334a7764584d694c434a6c654841694f6a457a4d4441344d546b304d4442392e57316c7359446d3244325243332d646555354a6547773437706a7049677050496c6f6e625146353739734d\nrefused-two-segments malformed 0 65794a30655841694f694a4b563151694c41304b49434a68624763694f694a49557a49314e694a392e65794a7063334d694f694a71623255694c41304b49434a6c654841694f6a457a4d4441344d546b7a4f44417344516f67496d6830644841364c79396c654746746347786c4c6d4e76625339706331397962323930496a7030636e566c6651\n"
+
+fn corpus_class(e: jwk.Error) -> String {
+    match e {
+        jwk.Malformed(_) => "malformed",
+        jwk.UnsupportedAlg | jwk.UnsupportedCrit => "unsupported",
+        jwk.BadSignature => "bad-signature",
+        jwk.Expired => "expired",
+        jwk.NotYetValid => "not-yet-valid",
+        jwk.Mismatch(_) => "mismatch",
+        jwk.MissingClaim(_) => "missing",
+        _ => "other",
+    }
+}
+
+fn next_field(row: String, mut at: u64) -> View[String] in row {
+    let start = at
+    let end = match string.find(row, start, " ") {
+        Some(space) => space,
+        None => string.byte_len(row),
+    }
+    at = end + 1
+    string.slice(row, start, end)
+}
+
+@test
+fn reviewed_16_case_decoder_corpus() -> Result[(), ()] {
+    let hk = result.unwrap(jwk.hmac_key(b64_s(S_A1_K)))
+    let mut keys: List[jwk.HmacKey] = list.new()
+    list.push(mut keys, take hk)
+    let set_k = jwk.hmac_keys(take keys)
+    let opts = claims.options(jwk.Hs256, 1300819379)
+
+    let data = REVIEWED_CORPUS
+    let mut at: u64 = 0
+    let mut count: u64 = 0
+    while at < string.byte_len(data) {
+        let end = option.unwrap(string.find(data, at, "\n"))
+        let row = string.slice(data, at, end)
+        let mut cursor: u64 = 0
+        let id = next_field(row, mut cursor)
+        let want_class = next_field(row, mut cursor)
+        let _ = next_field(row, mut cursor)
+        let raw = unhex_s(string.from(next_field(row, mut cursor)))
+        let got = match string.from_utf8(take raw) {
+            Error(_) => "not-text",
+            Ok(token) => match jwt.verify_hmac_set(token, opts, set_k) {
+                Ok(_) => "accepted",
+                Error(e) => corpus_class(e),
+            },
+        }
+        check_s(got == want_class, "corpus case \(id): got \(got), want \(want_class)")
+        count += 1
+        at = end + 1
+    }
+    check_s(count == 16, "all 16 corpus cases ran")
+    Ok(())
+}

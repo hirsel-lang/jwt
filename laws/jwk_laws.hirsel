@@ -1,0 +1,325 @@
+//! RFC 7517 JWK/JWKS parsing, key lookup/filtering, SEC 1 / RFC 8032 key validation,
+//! and RFC 7638 / RFC 8037 JWK Thumbprint laws.
+
+fn check_k(ok: bool, msg: String) {
+    if !ok {
+        fail(clone(msg))
+    }
+}
+
+fn err_of[T](take r: Result[T, jwk.Error]) -> Option[jwk.Error] {
+    match take r {
+        Ok(_) => None,
+        Error(e) => Some(e),
+    }
+}
+
+fn unhex_k(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    check_k(std.hex.decode(mut out, string.as_bytes(s)), "bad hex")
+    out
+}
+
+fn b64_k(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    check_k(std.base64.decode_url(mut out, string.as_bytes(s), false), "bad b64")
+    out
+}
+
+// RFC 7517 Appendix A.1, A.2, A.3.
+const SET_PUBLIC: String =
+    "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4\",\"y\":\"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM\",\"use\":\"enc\",\"kid\":\"1\"},{\"kty\":\"RSA\",\"n\":\"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\",\"e\":\"AQAB\",\"alg\":\"RS256\",\"kid\":\"2011-04-29\"}]}"
+
+const SET_PRIVATE_RSA: String =
+    "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\",\"e\":\"AQAB\",\"d\":\"X4cTteJY_gn4FYPsXB8rdXix5vwsg1FLN5E3EaG6RJoVH-HLLKD9M7dx5oo7GURknchnrRweUkC7hT5fJLM0WbFAKNLWY2vv7B6NqXSzUvxT0_YSfqijwp3RTzlBaCxWp4doFk5N2o8Gy_nHNKroADIkJ46pRUohsXywbReAdYaMwFs9tv8d_cPVY3i07a3t8MN6TNwm0dSawm9v47UiCl3Sk5ZiG7xojPLu4sbg1U2jx4IBTNBznbJSzFHK66jT8bgkuqsk0GjskDJk19Z4qwjwbsnn4j2WBii3RL-Us2lGVkY8fkFzme1z0HbIkfz0Y6mqnOYtqc0X4jfcKoAC8Q\",\"alg\":\"RS256\",\"kid\":\"2011-04-29\"}]}"
+
+const SET_SYMMETRIC: String =
+    "{\"keys\":[{\"kty\":\"oct\",\"alg\":\"A128KW\",\"k\":\"GawgguFyGrWKav7AX4VKUg\"},{\"kty\":\"oct\",\"k\":\"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow\",\"kid\":\"HMAC key used in JWS spec Appendix A.1 example\"}]}"
+
+// RFC 7638 Section 3.1 exact RSA JWK.
+const RFC7638_RSA_JWK: String =
+    "{\"kty\":\"RSA\",\"n\":\"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\",\"e\":\"AQAB\",\"alg\":\"RS256\",\"kid\":\"2011-04-29\"}"
+
+@test
+fn rfc7638_and_rfc8037_jwk_thumbprints() -> Result[(), ()] {
+    // 1. RFC 7638 section 3.1 RSA thumbprint.
+    let Ok(rsa_tp) = jwk.thumbprint_jwk(RFC7638_RSA_JWK) else {
+        fail("RFC 7638 RSA thumbprint failed")
+    }
+    check_k(rsa_tp == "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs", "RFC 7638 §3.1 RSA exact")
+    let rsa_pub = result.unwrap(jwk.parse_public_jwk(RFC7638_RSA_JWK))
+    check_k(
+        jwk.thumbprint_public(rsa_pub) == rsa_tp,
+        "thumbprint_public matches thumbprint_jwk (RSA)",
+    )
+
+    // Optional / private fields & whitespace/key order do not change thumbprint.
+    let reordered =
+        "{\n  \"kid\": \"other-kid\",\n  \"use\": \"sig\",\n  \"e\": \"AQAB\",\n  \"kty\": \"RSA\",\n  \"n\": \"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\"\n}"
+    check_k(jwk.thumbprint_jwk(reordered) == Ok(rsa_tp), "reordered RSA thumbprint identical")
+
+    // 2. RFC 8037 Appendix A.3 Ed25519 thumbprint.
+    let ed_jwk =
+        "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+    let Ok(ed_canon) = jwk.canonical_jwk_json(ed_jwk) else {
+        fail("ED canonical failed")
+    }
+    check_k(
+        ed_canon
+            == "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}",
+        "ED canonical json",
+    )
+    let Ok(ed_tp) = jwk.thumbprint_jwk(ed_jwk) else {
+        fail("ED thumbprint failed")
+    }
+    check_k(ed_tp == "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k", "RFC 8037 A.3 exact")
+    let ed_pub = result.unwrap(jwk.parse_public_jwk(ed_jwk))
+    check_k(jwk.thumbprint_public(ed_pub) == ed_tp, "thumbprint_public matches (Ed25519)")
+
+    // 3. EC P-256 thumbprint.
+    let ec256_jwk =
+        "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}"
+    let Ok(ec256_tp) = jwk.thumbprint_jwk(ec256_jwk) else {
+        fail("EC256 thumbprint failed")
+    }
+    check_k(ec256_tp == "oKIywvGUpTVTyxMQ3bwIIeQUudfr_CkLMjCE19ECD-U", "EC P-256 exact")
+    check_k(
+        jwk.thumbprint_public(result.unwrap(jwk.parse_public_jwk(ec256_jwk))) == ec256_tp,
+        "thumbprint_public matches (P-256)",
+    )
+
+    // 4. EC P-384 thumbprint.
+    let ec384_jwk =
+        "{\"kty\":\"EC\",\"crv\":\"P-384\",\"x\":\"SEMlWX99bH0mqW_JnTpTIod-O6t9cU5j3Z2cCRO629Q9d6krIVJxC5dnbYKPOoes\",\"y\":\"aWLoYjbZzu_aqsts_rW5jwP-fIxpGfzgyaottz6O5YwohGcvX1YytWqqzEEsNexL\"}"
+    let Ok(ec384_tp) = jwk.thumbprint_jwk(ec384_jwk) else {
+        fail("EC384 thumbprint failed")
+    }
+    check_k(ec384_tp == "7Xu8ujm8C5d3Jqz3k6VpA2P1kDRcWkS6Uq5tJcuyL3w", "EC P-384 exact")
+    check_k(
+        jwk.thumbprint_public(result.unwrap(jwk.parse_public_jwk(ec384_jwk))) == ec384_tp,
+        "thumbprint_public matches (P-384)",
+    )
+
+    // 5. oct thumbprint (RFC 7515 A.1 key).
+    let oct_jwk =
+        "{\"kty\":\"oct\",\"k\":\"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow\"}"
+    let Ok(oct_tp) = jwk.thumbprint_jwk(oct_jwk) else {
+        fail("oct thumbprint failed")
+    }
+    check_k(oct_tp == "y_x3gCJnL6oKGBBIXScabduwxTVy2Wd2bzRVEUbdUzc", "oct exact")
+    check_k(
+        jwk.thumbprint_hmac(result.unwrap(jwk.parse_hmac_jwk(oct_jwk))) == oct_tp,
+        "thumbprint_hmac matches",
+    )
+
+    // 6. Thumbprint rejects missing fields, unknown kty, duplicates, bad base64url.
+    check_k(
+        jwk.thumbprint_jwk("{\"kty\":\"RSA\",\"e\":\"AQAB\"}") == Error(jwk.BadKey),
+        "missing n",
+    )
+    check_k(
+        jwk.thumbprint_jwk("{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"AA\"}") == Error(jwk.BadKey),
+        "missing y",
+    )
+    check_k(
+        jwk.thumbprint_jwk("{\"kty\":\"AKP\",\"pub\":\"AA\"}") == Error(jwk.UnsupportedKey),
+        "unknown kty",
+    )
+    check_k(jwk.thumbprint_jwk("{\"kty\":\"oct\",\"k\":\"\"}") == Error(jwk.BadKey), "empty k")
+    check_k(jwk.thumbprint_jwk("{\"kty\":\"oct\",\"k\":\"AA==\"}") == Error(jwk.BadKey), "padded k")
+    check_k(
+        jwk.thumbprint_jwk("{\"kty\":\"oct\",\"kty\":\"oct\",\"k\":\"AAAA\"}")
+            == Error(jwk.Malformed(jwk.Duplicate)),
+        "dup kty",
+    )
+    Ok(())
+}
+
+@test
+fn rfc7517_jwks_parsing_lookup_and_filtering() -> Result[(), ()] {
+    let Ok(pub_set) = jwk.parse_public_jwks(SET_PUBLIC) else {
+        fail("SET_PUBLIC failed")
+    }
+    check_k(jwk.public_len(pub_set) == 1, "enc key skipped, 1 sig key retained")
+    let Ok(found) = jwk.find_public_by_kid(pub_set, "2011-04-29") else {
+        fail("find_public_by_kid failed")
+    }
+    check_k(jwk.public_alg(found) == Some(jwk.Rs256), "pinned RS256")
+    check_k(jwk.public_family(found) == jwk.Rsa, "RSA family")
+    check_k(err_of(jwk.find_public_by_kid(pub_set, "1")) == Some(jwk.NoKey), "enc kid skipped")
+
+    // Private key in set fails both public and HMAC set parsers.
+    check_k(
+        err_of(jwk.parse_public_jwks(SET_PRIVATE_RSA)) == Some(jwk.PrivateKey),
+        "public private key",
+    )
+    check_k(
+        err_of(jwk.parse_hmac_jwks(SET_PRIVATE_RSA)) == Some(jwk.PrivateKey),
+        "hmac private key",
+    )
+
+    // Symmetric set skips A128KW and retains RFC 7515 A.1 HMAC key.
+    let Ok(sym_set) = jwk.parse_hmac_jwks(SET_SYMMETRIC) else {
+        fail("SET_SYMMETRIC failed")
+    }
+    check_k(jwk.hmac_len(sym_set) == 1, "1 usable HMAC key")
+    let Ok(
+        hk,
+    ) = jwk.find_hmac_by_kid(sym_set, "HMAC key used in JWS spec Appendix A.1 example") else {
+        fail("find_hmac_by_kid failed")
+    }
+    check_k(jwk.hmac_alg(hk) == None, "unpinned alg")
+
+    // Filtering by kid / alg / use.
+    let mixed_json =
+        "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ed1\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"},{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"ec1\",\"use\":\"sig\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"},{\"kty\":\"EC\",\"crv\":\"P-384\",\"kid\":\"ec2\",\"x\":\"SEMlWX99bH0mqW_JnTpTIod-O6t9cU5j3Z2cCRO629Q9d6krIVJxC5dnbYKPOoes\",\"y\":\"aWLoYjbZzu_aqsts_rW5jwP-fIxpGfzgyaottz6O5YwohGcvX1YytWqqzEEsNexL\"}]}"
+    let mixed = result.unwrap(jwk.parse_public_jwks(mixed_json))
+    check_k(jwk.public_len(mixed) == 3, "3 mixed keys")
+    check_k(
+        jwk.public_len(jwk.filter_public(mixed, None, Some(jwk.Es256), None)) == 1,
+        "filter ES256",
+    )
+    check_k(
+        jwk.public_len(jwk.filter_public(mixed, None, Some(jwk.Es384), None)) == 1,
+        "filter ES384",
+    )
+    check_k(
+        jwk.public_len(jwk.filter_public(mixed, None, None, Some(string.from("sig")))) == 2,
+        "filter use=sig",
+    )
+    check_k(
+        jwk
+            .public_len(jwk.filter_public(
+            mixed,
+            Some(string.from("ed1")),
+            Some(jwk.EdDsa),
+            Some(string.from("sig")),
+        ))
+            == 1,
+        "filter combined",
+    )
+    check_k(
+        jwk.public_len(jwk.filter_public(mixed, Some(string.from("ed1")), Some(jwk.Rs256), None))
+            == 0,
+        "filter family mismatch",
+    )
+
+    // Duplicate kid -> AmbiguousKey.
+    let twins =
+        "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"dup\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"},{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"dup\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}"
+    let twin_set = result.unwrap(jwk.parse_public_jwks(twins))
+    check_k(
+        err_of(jwk.find_public_by_kid(twin_set, "dup")) == Some(jwk.AmbiguousKey),
+        "ambiguous kid",
+    )
+
+    // key_ops validation and oct refusal in public parser.
+    for bad_ops in [
+        "{\"key_ops\":[\"verify\",\"verify\"],\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}",
+        "{\"use\":\"sig\",\"key_ops\":[\"verify\",\"decrypt\"],\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}",
+        "{\"use\":\"enc\",\"key_ops\":[\"verify\"],\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}",
+    ] {
+        check_k(err_of(jwk.parse_public_jwk(bad_ops)) == Some(jwk.BadKey), "bad key_ops")
+    }
+    check_k(
+        err_of(jwk.parse_public_jwk(
+            "{\"kty\":\"oct\",\"alg\":\"HS256\",\"k\":\"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow\"}",
+        ))
+            == Some(jwk.UnsupportedKey),
+        "oct in public JWK refused",
+    )
+    Ok(())
+}
+
+@test
+fn curve_and_rsa_and_ed25519_key_validation() -> Result[(), ()] {
+    // 1. All 8 Ed25519 small-order points rejected.
+    for weak in [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    ] {
+        check_k(err_of(jwk.ed25519_key(unhex_k(weak))) == Some(jwk.BadKey), "weak Ed25519 rejected")
+    }
+
+    // 2. P-256 SEC 1 §3.2.2.1 curve checks (including Wycheproof x=0 edge case).
+    let zero256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    let p256 = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+    let zero_root = "66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4"
+    let a3_x = "7fcdce2770f6c45d4183cbee6fdb4b7b580733357be9ef13bacf6e3c7bd15445"
+    let Ok(_) = jwk.p256_key(unhex_k(zero256), unhex_k(zero_root)) else {
+        fail("(0, sqrt(b)) must be on P-256")
+    }
+    check_k(
+        err_of(jwk.p256_key(unhex_k(zero256), unhex_k(zero256))) == Some(jwk.BadKey),
+        "(0,0) off P-256",
+    )
+    check_k(
+        err_of(jwk.p256_key(unhex_k(p256), unhex_k(zero_root))) == Some(jwk.BadKey),
+        "x=p noncanonical P-256",
+    )
+    check_k(
+        err_of(jwk.p256_key(
+            unhex_k(a3_x),
+            unhex_k("c7f144cd1bbd9b7e872cdfedb9eeb9f4b3695d6ea90b24ad8a4623288588e5ac"),
+        ))
+            == Some(jwk.BadKey),
+        "off-curve P-256",
+    )
+
+    // 3. P-384 SEC 1 §3.2.2.1 curve checks (generator valid; origin, x=p, flipped-y, wrong len rejected).
+    let gx384 =
+        "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+    let gy384 =
+        "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+    let zero384 =
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    let p384 =
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"
+    let Ok(_) = jwk.p384_key(unhex_k(gx384), unhex_k(gy384)) else {
+        fail("P-384 generator must be valid")
+    }
+    check_k(
+        err_of(jwk.p384_key(unhex_k(zero384), unhex_k(zero384))) == Some(jwk.BadKey),
+        "(0,0) off P-384",
+    )
+    check_k(
+        err_of(jwk.p384_key(unhex_k(p384), unhex_k(gy384))) == Some(jwk.BadKey),
+        "x=p noncanonical P-384",
+    )
+    let mut bad_gy384 = unhex_k(gy384)
+    bad_gy384[47] = bad_gy384[47] ^ 1u8
+    check_k(
+        err_of(jwk.p384_key(unhex_k(gx384), take bad_gy384)) == Some(jwk.BadKey),
+        "off-curve P-384",
+    )
+    check_k(
+        err_of(jwk.p384_key(unhex_k(zero256), unhex_k(zero256))) == Some(jwk.BadKey),
+        "32-byte coord on P-384",
+    )
+
+    // 4. RSA modulus & exponent checks.
+    let short_n = b64_k(
+        "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ",
+    )
+    let mut bad_msb = clone(short_n)
+    bad_msb[0] = 127u8
+    check_k(
+        err_of(jwk.rsa_key(take bad_msb, b64_k("AQAB"))) == Some(jwk.BadKey),
+        "2047-bit RSA rejected",
+    )
+    let mut even_n = clone(short_n)
+    even_n[255] = even_n[255] & 254u8
+    check_k(
+        err_of(jwk.rsa_key(take even_n, b64_k("AQAB"))) == Some(jwk.BadKey),
+        "even RSA modulus rejected",
+    )
+    check_k(err_of(jwk.rsa_key(clone(short_n), b64_k("AQ"))) == Some(jwk.BadKey), "e=1 rejected")
+    check_k(err_of(jwk.rsa_key(take short_n, b64_k("BA"))) == Some(jwk.BadKey), "e=4 rejected")
+    Ok(())
+}

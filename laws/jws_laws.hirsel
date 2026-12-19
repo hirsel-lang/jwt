@@ -1,0 +1,306 @@
+//! RFC 7515, RFC 8037, and independent Python-cryptography JWS verification & signing laws.
+
+fn check(ok: bool, msg: String) {
+    if !ok {
+        fail(clone(msg))
+    }
+}
+
+fn b64(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    check(std.base64.decode_url(mut out, string.as_bytes(s), false), "bad b64 fixture")
+    out
+}
+
+// RFC 7515 Appendix A.1 (HS256).
+const A1: String =
+    "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+
+const A1_PAYLOAD: String =
+    "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+
+const A1_K: String =
+    "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow"
+
+const A1_EXP: u64 = 1300819380
+
+// RFC 7515 Appendix A.2 (RS256).
+const A2: String =
+    "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4BAynRFdiuB--f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K0GarZRmB_eSN9383LcOLn6_dO--xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqvhJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhWkWywlVmtVrBp0igcN_IoypGlUPQGe77Rw"
+
+const A2_N: String =
+    "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ"
+
+// RFC 7515 Appendix A.3 (ES256, IEEE P1363 r || s).
+const A3: String =
+    "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
+
+// RFC 8037 Appendix A.4 & A.2 (EdDSA / Ed25519).
+const ED: String =
+    "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg"
+
+const ED_JWK: String =
+    "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
+
+const ED_JWT: String =
+    "eyJhbGciOiJFZERTQSIsImtpZCI6InJmYzgwMzciLCJ0eXAiOiJhdCtqd3QifQ.eyJpc3MiOiJmaXh0dXJlIiwiYXVkIjoicGxhY2UiLCJzdWIiOiJ1c2VyLTQyIiwiZXhwIjoyMDB9.3b1jweL07MhTRmDO6sm9UnqZKc6VkLTmjd5HWX_I-_6CaifNM1w5aMnlzlLqTaEmQzKuEdywLLDBBJnzjtoQCA"
+
+// Independent Python-oracle HS384 and HS512 vectors at RFC 7518 section 3.2 minimum key lengths.
+const HS384_KEY: String = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4v"
+
+const HS384_JWT: String =
+    "eyJhbGciOiJIUzM4NCIsInR5cCI6IkpXVCJ9.eyJleHAiOjIwMDB9.syYs9ytrLz3Y-29iRttjdH2fkdjqeF0983ZXZiDtCT-TwS5h7M4Y6aIS1t44T4F-"
+
+const HS384_SHORT_KEY: String = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4"
+
+const HS512_KEY: String =
+    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-Pw"
+
+const HS512_JWT: String =
+    "eyJhbGciOiJIUzUxMiIsInR5cCI6IkpXVCJ9.eyJleHAiOjIwMDB9.hXzHG-kmm4Bl_KCDOK8wD-wcEf0CS5R7l43gGO6fhq0Wo45XRLQ4q5Jv5pSpzmW8oEITTfYvY6E880ayKlK--w"
+
+const HS512_SHORT_KEY: String =
+    "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-"
+
+// Independent Python-cryptography ES384 (P-384) vector.
+const ES384_X: String = "SEMlWX99bH0mqW_JnTpTIod-O6t9cU5j3Z2cCRO629Q9d6krIVJxC5dnbYKPOoes"
+
+const ES384_Y: String = "aWLoYjbZzu_aqsts_rW5jwP-fIxpGfzgyaottz6O5YwohGcvX1YytWqqzEEsNexL"
+
+const ES384_JWT: String =
+    "eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJpc3N1ZXItMzg0Iiwic3ViIjoidTEiLCJleHAiOjIwMDB9.rzRHNjukhFXWotQnvFp0DOU1aRzBqrg1oY6hR4ZciBfAEgiBmSoihJsdGouj0xLz7fX0oeGbt10LiDGB2UurQpbsO5zhITywHgnXAv2URc-KbPrhxZC2LO2VPVjYX9Qd"
+
+// Independent Python-cryptography 2048-bit RSA PS256 vector.
+const ORACLE_RSA_N: String =
+    "mAkewA45jLQJENqcsHTVoVKzTslaotWX5XdAo2NizLt0MSJ2pBWLoL9IRt3lOTcJ4lGM5A0AvmtiOv34YIsfpuvtmWBeSeyQq7FRsseBlG5QuH8h94b4uj17WFuIFveRppHLb8BQma-NyyWJAdyxoP8Mxq8R2C7d72S6qGKCb5dgCvEUG6N38vPZdXveF4_7shNtDE9YCHRtb1A8WGm6OfD8OnOnGxsmUZoVPjLZz9Y-tNovdV_yE9g7fgSn95YqkkEdwlLzBAGW8qbtEPYoXvzIBrDr0rR9Ugnq8ZKIz6dDURsFC62TaJl17t3PcXtWXCuiHFfwlQxj_WzVkaapFQ"
+
+const PS256_JWT: String =
+    "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJyc2Etb3JhY2xlIiwiZXhwIjoyMDAwfQ.kXSGsNrfFU1D4djY6TR6GuwmAtMnJ06fvuhiw6WAEkDH2UlQkIbVlubOZpgZ1W50TL6aFBotoNkcVaxjvFVGNBezevMK6_Gg57D3pmteOxPnJT1RIOcHIgfVEpQP-yU-cO5sI8tFugyuMf6fuUxreaI9XWYpTi-opzje3yb-mDQoH7ax7RKxEIRtOAsfqaVG92trOjj9pjd6o_wxgdGlRYbc12KOwNxremv023w45uvlznui9z4R6wqZt-uhj6grZa59I8lRZ-7fEtZi3YJ422O9o75dWDUxUq3cnb2pT3c5QVFQ-QxqNRUT_XmQHA_bMQedG58g177dNGg4ysGLOQ"
+
+fn hs_key() -> jwk.HmacKey {
+    result.unwrap(jwk.hmac_key(b64(A1_K)))
+}
+
+fn flip_sig_char(token: String) -> String {
+    let n = string.byte_len(token)
+    let mut out = string.from(string.slice(token, 0, n - 2))
+    let c = string.as_bytes(token)[n - 2]
+    if c == b'A' {
+        string.push(mut out, "B")
+    } else {
+        string.push(mut out, "A")
+    }
+    string.push(mut out, string.slice(token, n - 1, n))
+    out
+}
+
+@test
+fn rfc7515_a1_hs256_verify_and_sign() -> Result[(), ()] {
+    let Ok(verified) = jws.verify_hmac(A1, jwk.allow(jwk.Hs256), hs_key()) else {
+        fail("A1 JWS failed")
+    }
+    check(verified.payload == b64(A1_PAYLOAD), "A1 payload")
+    check(verified.header.alg == jwk.Hs256, "A1 alg")
+    check(verified.header.typ == Some(string.from("JWT")), "A1 typ")
+
+    let opts = claims.with_iss(claims.options(jwk.Hs256, A1_EXP - 1), "joe")
+    let Ok(tok) = jwt.verify_hmac(A1, opts, hs_key()) else {
+        fail("A1 JWT failed")
+    }
+    check(tok.claims.exp == Some(A1_EXP), "A1 exp")
+    check(tok.claims.iss == Some(string.from("joe")), "A1 iss")
+
+    // Exact signing reproduction with existing prefix preserved.
+    let header = "{\"typ\":\"JWT\",\r\n \"alg\":\"HS256\"}"
+    let mut buf = string.from("prefix:")
+    let Ok(_) = jws.sign_hmac(hs_key(), jwk.Hs256, mut buf, header, b64(A1_PAYLOAD)) else {
+        fail("A1 sign_hmac failed")
+    }
+    let mut want = string.from("prefix:")
+    string.push(mut want, A1)
+    check(buf == want, "A1 sign byte-for-byte")
+    Ok(())
+}
+
+@test
+fn rfc7515_a2_rs256_and_a3_es256() -> Result[(), ()] {
+    let a2_key = result.unwrap(jwk.rsa_key(b64(A2_N), b64("AQAB")))
+    let Ok(v2) = jws.verify_public(A2, jwk.allow(jwk.Rs256), a2_key) else {
+        fail("A2 RS256 failed")
+    }
+    check(v2.header.alg == jwk.Rs256, "A2 alg")
+    check(
+        jws.verify_public(flip_sig_char(A2), jwk.allow(jwk.Rs256), a2_key)
+            == Error(jwk.BadSignature),
+        "A2 flipped",
+    )
+
+    let a3_key = result
+        .unwrap(jwk.p256_key(
+        b64("f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU"),
+        b64("x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"),
+    ))
+    let Ok(v3) = jws.verify_public(A3, jwk.allow(jwk.Es256), a3_key) else {
+        fail("A3 ES256 failed")
+    }
+    check(v3.header.alg == jwk.Es256, "A3 alg")
+    let mut a3_bad = string.from(string.slice(A3, 0, string.byte_len(A3) - 2))
+    string.push(mut a3_bad, "2Q")
+    check(
+        jws.verify_public(a3_bad, jwk.allow(jwk.Es256), a3_key) == Error(jwk.BadSignature),
+        "A3 flipped",
+    )
+    Ok(())
+}
+
+@test
+fn rfc8037_eddsa_vectors() -> Result[(), ()] {
+    let ed_key = result.unwrap(jwk.parse_public_jwk(ED_JWK))
+    let Ok(v) = jws.verify_public(ED, jwk.allow(jwk.EdDsa), ed_key) else {
+        fail("RFC 8037 A.4 failed")
+    }
+    check(v.payload == string.as_bytes("Example of Ed25519 signing"), "ED payload")
+    check(
+        jws.verify_public(flip_sig_char(ED), jwk.allow(jwk.EdDsa), ed_key)
+            == Error(jwk.BadSignature),
+        "ED flipped",
+    )
+
+    let keyed = jwk.public_with_kid(take ed_key, "rfc8037")
+    let mut list_k: List[jwk.PublicKey] = list.new()
+    list.push(mut list_k, take keyed)
+    let set_k = jwk.public_keys(take list_k)
+    let opts = claims.with_aud(claims.with_iss(claims.options(jwk.EdDsa, 100), "fixture"), "place")
+    let Ok(tok) = jwt.verify_public_set(ED_JWT, opts, set_k) else {
+        fail("ED_JWT failed")
+    }
+    check(tok.header.typ == Some(string.from("at+jwt")), "ED typ")
+    check(tok.header.kid == Some(string.from("rfc8037")), "ED kid")
+    check(tok.claims.sub == Some(string.from("user-42")), "ED sub")
+    check(tok.claims.exp == Some(200u64), "ED exp")
+    Ok(())
+}
+
+fn check_hs_variant(alg: jwk.Alg, key_b64: String, short_b64: String, expected: String) {
+    let k = result.unwrap(jwk.hmac_key(b64(key_b64)))
+    let mut tok = string.new()
+    let Ok(_) = jwt.sign_hmac(k, alg, mut tok, "{\"exp\":2000}") else {
+        fail("sign_hmac failed")
+    }
+    check(tok == expected, "signed token matches independent Python oracle")
+
+    let opts = claims.options(alg, 1000)
+    let Ok(verified) = jwt.verify_hmac(expected, opts, k) else {
+        fail("verify_hmac failed")
+    }
+    check(verified.header.alg == alg && verified.claims.exp == Some(2000u64), "verified fields")
+
+    // Short key is refused on sign (preserving out prefix) and on verify.
+    let short_k = result.unwrap(jwk.hmac_key(b64(short_b64)))
+    let mut kept = string.from("kept")
+    check(
+        jwt.sign_hmac(short_k, alg, mut kept, "{\"exp\":2000}") == Error(jwk.KeyTooShort),
+        "short sign",
+    )
+    check(kept == "kept", "out buffer preserved on sign error")
+    check(
+        jws.verify_hmac(expected, jwk.allow(alg), short_k) == Error(jwk.KeyTooShort),
+        "short verify",
+    )
+}
+
+@test
+fn hs384_and_hs512_roundtrip() -> Result[(), ()] {
+    check_hs_variant(jwk.Hs384, HS384_KEY, HS384_SHORT_KEY, HS384_JWT)
+    check_hs_variant(jwk.Hs512, HS512_KEY, HS512_SHORT_KEY, HS512_JWT)
+    Ok(())
+}
+
+@test
+fn es384_and_ps256_vectors() -> Result[(), ()] {
+    let p384_k = result.unwrap(jwk.p384_key(b64(ES384_X), b64(ES384_Y)))
+    let es384_opts = claims.with_iss(claims.options(jwk.Es384, 1500), "issuer-384")
+    let Ok(es_tok) = jwt.verify_public(ES384_JWT, es384_opts, p384_k) else {
+        fail("ES384 verify failed")
+    }
+    check(es_tok.claims.sub == Some(string.from("u1")), "ES384 sub")
+    check(
+        jws.verify_public(flip_sig_char(ES384_JWT), jwk.allow(jwk.Es384), p384_k)
+            == Error(jwk.BadSignature),
+        "ES384 flip",
+    )
+
+    let rsa_k = result.unwrap(jwk.rsa_key(b64(ORACLE_RSA_N), b64("AQAB")))
+    let opts = claims.with_iss(claims.options(jwk.Ps256, 1500), "rsa-oracle")
+    let Ok(t) = jwt.verify_public(PS256_JWT, opts, rsa_k) else {
+        fail("PS256 verify failed")
+    }
+    check(t.header.alg == jwk.Ps256 && t.claims.exp == Some(2000u64), "PS256 fields")
+    check(
+        jws.verify_public(flip_sig_char(PS256_JWT), jwk.allow(jwk.Ps256), rsa_k)
+            == Error(jwk.BadSignature),
+        "PS256 flip",
+    )
+    Ok(())
+}
+
+@test
+fn custom_sign_and_verify_hooks_and_peek() -> Result[(), ()] {
+    let key_bytes = b64(A1_K)
+    let mut out = string.new()
+    let Ok(
+        _,
+    ) = jwt.sign_with(
+        jwk.Hs256,
+        Some(string.from("hook-1")),
+        mut out,
+        "{\"sub\":\"alice\",\"exp\":5000}",
+        fn(alg: jwk.Alg, input: Bytes) -> Result[Bytes, jwk.Error] {
+            check(alg == jwk.Hs256, "hook alg")
+            let tag = std.hmac.sha256(key_bytes, input)
+            let mut sig: Bytes = list.with_capacity(32)
+            let _ = bytebuf.append_inline(mut sig, tag, 0, 32)
+            Ok(take sig)
+        },
+    ) else {
+        fail("sign_with failed")
+    }
+
+    let Ok(peeked) = jws.peek_header(out) else {
+        fail("peek_header failed")
+    }
+    check(peeked.alg == jwk.Hs256 && peeked.kid == Some(string.from("hook-1")), "peeked header")
+    check(peeked.typ == Some(string.from("JWT")), "peeked typ")
+
+    let opts = claims.with_sub(claims.options(jwk.Hs256, 4000), "alice")
+    let Ok(
+        verified,
+    ) = jwt.verify_with(
+        out,
+        opts,
+        fn(h: jws.Header, input: Bytes, sig: Bytes) -> Result[bool, jwk.Error] {
+            check(h.kid == Some(string.from("hook-1")), "verify hook kid")
+            let tag = std.hmac.sha256(key_bytes, input)
+            let mut expected: Bytes = list.with_capacity(32)
+            let _ = bytebuf.append_inline(mut expected, tag, 0, 32)
+            Ok(std.hmac.equal(expected, sig))
+        },
+    ) else {
+        fail("verify_with failed")
+    }
+    check(verified.claims.sub == Some(string.from("alice")), "verify_with sub")
+
+    // Sign hook returning error leaves sink untouched.
+    let mut untouched = string.from("stay")
+    let err = jwt.sign_with(
+        jwk.EdDsa,
+        None,
+        mut untouched,
+        "{\"exp\":5000}",
+        fn(_alg: jwk.Alg, _input: Bytes) -> Result[Bytes, jwk.Error] {
+            Error(jwk.BadKey)
+        },
+    )
+    check(err == Error(jwk.BadKey) && untouched == "stay", "sign_with rollback")
+    Ok(())
+}

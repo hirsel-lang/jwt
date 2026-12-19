@@ -1,0 +1,228 @@
+//! RFC 7519 registered claims parsing and deterministic validation laws.
+//! Ported edge cases from Keats/jsonwebtoken (validation.rs) and golang-jwt/jwt (validator_test.go, parser_test.go).
+
+fn check_c(ok: bool, msg: String) {
+    if !ok {
+        fail(clone(msg))
+    }
+}
+
+fn must_claims(json: String) -> claims.Claims {
+    match claims.parse(json) {
+        Ok(take c) => take c,
+        Error(_) => fail("expected valid claims: \(json)"),
+    }
+}
+
+@test
+fn time_boundaries_exp_nbf_iat_and_leeway() -> Result[(), ()] {
+    let c = must_claims("{\"exp\":1000,\"nbf\":500,\"iat\":400}")
+
+    // exp boundary without leeway: 999 valid, 1000 expired (RFC 7519 §4.1.4).
+    check_c(claims.validate(c, claims.options(jwk.Hs256, 999)) == Ok(()), "exp - 1 valid")
+    check_c(
+        claims.validate(c, claims.options(jwk.Hs256, 1000)) == Error(jwk.Expired),
+        "at exp expired",
+    )
+    check_c(
+        claims.validate(c, claims.options(jwk.Hs256, 1001)) == Error(jwk.Expired),
+        "past exp expired",
+    )
+
+    // exp boundary with leeway 60: 1059 valid, 1060 expired.
+    let l_ok = claims.with_leeway(claims.options(jwk.Hs256, 1059), 60)
+    let l_exp = claims.with_leeway(claims.options(jwk.Hs256, 1060), 60)
+    check_c(claims.validate(c, l_ok) == Ok(()), "exp + leeway - 1 valid")
+    check_c(claims.validate(c, l_exp) == Error(jwk.Expired), "exp + leeway expired")
+
+    // nbf boundary without leeway: 500 valid, 499 NotYetValid.
+    check_c(claims.validate(c, claims.options(jwk.Hs256, 500)) == Ok(()), "at nbf valid")
+    check_c(
+        claims.validate(c, claims.options(jwk.Hs256, 499)) == Error(jwk.NotYetValid),
+        "before nbf",
+    )
+
+    // nbf boundary with leeway 60: 440 valid, 439 NotYetValid.
+    check_c(
+        claims.validate(c, claims.with_leeway(claims.options(jwk.Hs256, 440), 60)) == Ok(()),
+        "nbf - leeway valid",
+    )
+    check_c(
+        claims.validate(c, claims.with_leeway(claims.options(jwk.Hs256, 439), 60))
+            == Error(jwk.NotYetValid),
+        "nbf - leeway - 1 rejected",
+    )
+
+    // iat in the future rejected unless within leeway.
+    let future_iat = must_claims("{\"exp\":2000,\"iat\":1100}")
+    check_c(
+        claims.validate(future_iat, claims.options(jwk.Hs256, 1000)) == Error(jwk.NotYetValid),
+        "future iat",
+    )
+    check_c(
+        claims.validate(future_iat, claims.with_leeway(claims.options(jwk.Hs256, 1040), 60))
+            == Ok(()),
+        "iat within leeway",
+    )
+    let mut skip_iat = claims.options(jwk.Hs256, 1000)
+    skip_iat.validate_iat = false
+    check_c(claims.validate(future_iat, skip_iat) == Ok(()), "iat validation disabled")
+
+    // Saturating clock arithmetic at u64 extremes (zero and U64_MAX).
+    let early = must_claims("{\"exp\":10,\"nbf\":0,\"iat\":0}")
+    check_c(
+        claims.validate(early, claims.with_leeway(claims.options(jwk.Hs256, 0), 60)) == Ok(()),
+        "now=0 leeway=60",
+    )
+    let far = must_claims("{\"exp\":18446744073709551615,\"nbf\":18446744073709551615}")
+    check_c(
+        claims.validate(far, claims.with_leeway(claims.options(jwk.Hs256, int.U64_MAX - 5), 100))
+            == Ok(()),
+        "near U64_MAX saturation",
+    )
+    Ok(())
+}
+
+@test
+fn issuer_subject_and_audience_validation() -> Result[(), ()] {
+    // Single-string aud vs string-array aud.
+    let single = must_claims(
+        "{\"iss\":\"auth.example\",\"sub\":\"user-7\",\"aud\":\"api\",\"exp\":2000,\"jti\":\"id-1\"}",
+    )
+    check_c(single.aud == [string.from("api")], "single aud parsed")
+    check_c(single.has_aud, "has_aud true")
+    check_c(single.jti == Some(string.from("id-1")), "jti parsed")
+
+    let ok_opts = claims.with_sub(
+        claims.with_aud(claims.with_iss(claims.options(jwk.Hs256, 1000), "auth.example"), "api"),
+        "user-7",
+    )
+    check_c(claims.validate(single, ok_opts) == Ok(()), "single aud matches")
+
+    // Multi-issuer and multi-audience allow-lists.
+    let multi = must_claims("{\"iss\":\"idp-b\",\"aud\":[\"svc-1\",\"svc-2\"],\"exp\":2000}")
+    let multi_opts = claims.with_aud_any(
+        claims.with_iss_any(
+            claims.options(jwk.Hs256, 1000),
+            [string.from("idp-a"), string.from("idp-b")],
+        ),
+        [string.from("svc-2"), string.from("svc-3")],
+    )
+    check_c(claims.validate(multi, multi_opts) == Ok(()), "multi iss/aud intersect")
+
+    // Mismatches and missing required claims.
+    check_c(
+        claims.validate(multi, claims.with_iss(claims.options(jwk.Hs256, 1000), "other"))
+            == Error(jwk.Mismatch(jwk.Iss)),
+        "iss mismatch",
+    )
+    check_c(
+        claims.validate(multi, claims.with_aud(claims.options(jwk.Hs256, 1000), "svc-9"))
+            == Error(jwk.Mismatch(jwk.Aud)),
+        "aud mismatch",
+    )
+    check_c(
+        claims.validate(
+            multi,
+            claims.with_sub(claims.with_aud(claims.options(jwk.Hs256, 1000), "svc-1"), "someone"),
+        )
+            == Error(jwk.MissingClaim(jwk.Sub)),
+        "missing sub",
+    )
+    check_c(
+        claims.validate(
+            single,
+            claims.with_sub(claims.with_aud(claims.options(jwk.Hs256, 1000), "api"), "other"),
+        )
+            == Error(jwk.Mismatch(jwk.Sub)),
+        "sub mismatch",
+    )
+
+    // RFC 7519 §4.1.3: unexpected aud (including empty array) rejected by default.
+    let empty_aud = must_claims("{\"aud\":[],\"exp\":2000}")
+    check_c(
+        claims.validate(empty_aud, claims.options(jwk.Hs256, 1000)) == Error(jwk.Mismatch(jwk.Aud)),
+        "empty aud rejected",
+    )
+    check_c(
+        claims.validate(single, claims.options(jwk.Hs256, 1000)) == Error(jwk.Mismatch(jwk.Aud)),
+        "unexpected aud rejected",
+    )
+    let mut allow_extra_aud = claims.options(jwk.Hs256, 1000)
+    allow_extra_aud.reject_unexpected_aud = false
+    check_c(
+        claims.validate(single, allow_extra_aud) == Ok(()),
+        "unexpected aud allowed when opted out",
+    )
+
+    // Missing aud when expected.
+    let no_aud = must_claims("{\"exp\":2000}")
+    check_c(!no_aud.has_aud, "has_aud false")
+    check_c(
+        claims.validate(no_aud, claims.options(jwk.Hs256, 1000)) == Ok(()),
+        "no aud ok when none expected",
+    )
+    check_c(
+        claims.validate(no_aud, claims.with_aud(claims.options(jwk.Hs256, 1000), "api"))
+            == Error(jwk.MissingClaim(jwk.Aud)),
+        "missing aud when expected",
+    )
+    Ok(())
+}
+
+@test
+fn required_claims_and_custom_json_types() -> Result[(), ()] {
+    // Default require_exp rejects missing exp; disabling allows exp-less tokens.
+    let no_exp = must_claims("{\"sub\":\"u1\",\"custom\":{\"k\":[1,-2,3.5,true,null]}}")
+    check_c(
+        claims.validate(no_exp, claims.options(jwk.Hs256, 1000))
+            == Error(jwk.MissingClaim(jwk.Exp)),
+        "require_exp default",
+    )
+    let mut relaxed = claims.options(jwk.Hs256, 1000)
+    relaxed.require_exp = false
+    check_c(claims.validate(no_exp, relaxed) == Ok(()), "no exp ok when disabled")
+
+    // Explicit required_claims enforcement.
+    let req_opts = claims.with_required(
+        claims.options(jwk.Hs256, 1000),
+        [jwk.Exp, jwk.Sub, jwk.Jti],
+    )
+    let missing_jti = must_claims("{\"exp\":2000,\"sub\":\"u1\"}")
+    check_c(
+        claims.validate(missing_jti, req_opts) == Error(jwk.MissingClaim(jwk.Jti)),
+        "missing jti",
+    )
+    let with_jti = must_claims("{\"exp\":2000,\"sub\":\"u1\",\"jti\":\"j-99\"}")
+    check_c(claims.validate(with_jti, req_opts) == Ok(()), "all required present")
+    Ok(())
+}
+
+@test
+fn malformed_claims_rejected() -> Result[(), ()] {
+    for bad in ["[]", "\"hello\"", "123", "null"] {
+        check_c(claims.parse(bad) == Error(jwk.Malformed(jwk.NotObject)), "non-object claims")
+    }
+    check_c(
+        claims.parse("{\"exp\":1,\"exp\":2}") == Error(jwk.Malformed(jwk.Duplicate)),
+        "dup claim",
+    )
+    for bad_json in [
+        "{\"exp\":\"1000\"}",
+        "{\"exp\":-1}",
+        "{\"exp\":1000.5}",
+        "{\"nbf\":true}",
+        "{\"iat\":\"now\"}",
+        "{\"iss\":123}",
+        "{\"sub\":false}",
+        "{\"jti\":[]}",
+        "{\"aud\":123}",
+        "{\"aud\":[\"ok\", 42]}",
+        "{\"exp\":1000",
+    ] {
+        check_c(
+            claims.parse(bad_json) == Error(jwk.Malformed(jwk.Json)), "bad claim type: \(bad_json)",
+        )
+    }
+    Ok(())
+}

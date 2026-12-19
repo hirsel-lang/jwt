@@ -1,0 +1,1107 @@
+//! RFC 7517 JWK/JWKS parsing, key selection, RFC 7638 JWK Thumbprints, and
+//! typed cryptographic keys for RFC 7515 JWS and RFC 7519 JWT.
+//!
+//! Strictly zero-authority: all verification, HMAC signing, curve checks, and
+//! SHA-256 thumbprint hashing are pure deterministic computation.
+
+/// Longest JWK or JWK Set JSON document accepted, in bytes (1 MiB).
+pub const MAX_JWKS: u64 = 1048576
+
+/// The JWS signing/verification algorithms supported by this package
+/// (RFC 7518 section 3.1, RFC 8037 section 3.1).
+///
+/// `"none"` is intentionally absent and can never be allowed.
+pub type Alg: key = Hs256 | Hs384 | Hs512 | EdDsa | Es256 | Es384 | Rs256 | Ps256
+
+/// Cryptographic key family. Every key carries its family, preventing
+/// cross-family algorithm confusion (RFC 8725 section 2.1).
+pub type KeyFamily: key = Mac | Rsa | EcP256 | EcP384 | OkpEd25519
+
+/// A non-empty explicit algorithm allow-list.
+pub type Allow: shareable + send {
+    first: Alg,
+    rest: List[Alg],
+}
+
+/// Structural rejection reason before any signature check runs.
+pub type Fault: key + send =
+    Size
+    | Segments
+    | Encoding
+    | Utf8
+    | Json
+    | NotObject
+    | Duplicate
+    | MissingAlg
+    | InvalidClaim
+
+/// Registered JWT claim identifier (RFC 7519 section 4.1).
+pub type Claim: key + send = Iss | Sub | Aud | Exp | Nbf | Iat | Jti
+
+/// Structured error returned across `jwk`, `jws`, `claims`, and `jwt`.
+pub type Error: key + send =
+    Malformed(Fault)
+    | UnsupportedAlg
+    | UnsupportedCrit
+    | WrongKey
+    | BadSignature
+    | Expired
+    | NotYetValid
+    | Mismatch(Claim)
+    | MissingClaim(Claim)
+    | NoKey
+    | AmbiguousKey
+    | BadKey
+    | UnsupportedKey
+    | PrivateKey
+    | KeyTooShort
+
+type PublicMaterial: shareable + send =
+    EdPoint(Bytes)
+    | EcP256Point(Bytes)
+    | EcP384Point(Bytes)
+    | RsaPublic(Bytes, Bytes)
+
+/// A validated public verification key (Ed25519, P-256, P-384, or RSA).
+///
+/// Its cryptographic family fixes which algorithms can use it, with optional
+/// pinned `alg`, `kid`, and `use` metadata.
+pub opaque type PublicKey: shareable + send {
+    material: PublicMaterial,
+    alg: Option[Alg],
+    kid: Option[String],
+    usage: Option[String],
+}
+
+/// A JWK Set's usable public verification keys, in document order.
+pub opaque type PublicKeys: shareable + send {
+    keys: List[PublicKey],
+}
+
+/// A validated symmetric HMAC key (RFC 7518 section 3.2, >= 32 bytes).
+///
+/// Separate from `PublicKey` at the type level so asymmetric public keys can
+/// never be passed to HMAC verification.
+pub opaque type HmacKey: shareable + send {
+    key: Bytes,
+    alg: Option[Alg],
+    kid: Option[String],
+    usage: Option[String],
+}
+
+/// An ordered set of HMAC verification keys.
+pub opaque type HmacKeys: shareable + send {
+    keys: List[HmacKey],
+}
+
+/// Returns the canonical JWS `"alg"` header string for `a`. Allocates nothing.
+pub fn alg_name(a: Alg) -> String noalloc {
+    match a {
+        Hs256 => "HS256",
+        Hs384 => "HS384",
+        Hs512 => "HS512",
+        EdDsa => "EdDSA",
+        Es256 => "ES256",
+        Es384 => "ES384",
+        Rs256 => "RS256",
+        Ps256 => "PS256",
+    }
+}
+
+/// Parses a JWS `"alg"` name. `"none"` and all unsupported names return `None`.
+pub fn parse_alg(s: String) -> Option[Alg] noalloc {
+    if s == "HS256" {
+        Some(Hs256)
+    } else if s == "HS384" {
+        Some(Hs384)
+    } else if s == "HS512" {
+        Some(Hs512)
+    } else if s == "EdDSA" {
+        Some(EdDsa)
+    } else if s == "ES256" {
+        Some(Es256)
+    } else if s == "ES384" {
+        Some(Es384)
+    } else if s == "RS256" {
+        Some(Rs256)
+    } else if s == "PS256" {
+        Some(Ps256)
+    } else {
+        None
+    }
+}
+
+/// Returns the cryptographic key family required by algorithm `a`.
+pub fn alg_family(a: Alg) -> KeyFamily noalloc {
+    match a {
+        Hs256 | Hs384 | Hs512 => Mac,
+        EdDsa => OkpEd25519,
+        Es256 => EcP256,
+        Es384 => EcP384,
+        Rs256 | Ps256 => Rsa,
+    }
+}
+
+/// Minimum HMAC key length in bytes required by RFC 7518 section 3.2.
+pub fn hmac_min_key_len(a: Alg) -> Option[u64] noalloc {
+    match a {
+        Hs256 => Some(32),
+        Hs384 => Some(48),
+        Hs512 => Some(64),
+        _ => None,
+    }
+}
+
+/// Builds an allow-list containing a single algorithm.
+pub fn allow(a: Alg) -> Allow noalloc {
+    Allow(first: a, rest: list.new())
+}
+
+/// Builds an allow-list containing `first` and every algorithm in `rest`.
+pub fn allow_many(first: Alg, take rest: List[Alg]) -> Allow noalloc {
+    Allow(first: first, rest: take rest)
+}
+
+/// Reports whether `a` is permitted by `accept`.
+pub fn allows(accept: Allow, a: Alg) -> bool noalloc {
+    accept.first == a || list.contains(accept.rest, a)
+}
+
+fn material_family(m: PublicMaterial) -> KeyFamily noalloc {
+    match m {
+        EdPoint(_) => OkpEd25519,
+        EcP256Point(_) => EcP256,
+        EcP384Point(_) => EcP384,
+        RsaPublic(_, _) => Rsa,
+    }
+}
+
+/// Constructs a validated Ed25519 public key (32 bytes, excluding all small-order
+/// and noncanonical encodings named by `ed25519.weak_point`).
+pub fn ed25519_key(take x: Bytes) -> Result[PublicKey, Error] {
+    Ok(PublicKey(material: ed25519_material(take x)?, alg: None, kid: None, usage: None))
+}
+
+fn ed25519_material(take x: Bytes) -> Result[PublicMaterial, Error] {
+    if ed25519.weak_point(x) {
+        return Error(BadKey)
+    }
+    Ok(EdPoint(take x))
+}
+
+/// Constructs a validated NIST P-256 public key from 32-byte big-endian affine
+/// coordinates `(x, y)` verified to lie on the curve (SEC 1 section 3.2.2.1).
+pub fn p256_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error] {
+    Ok(PublicKey(material: p256_material(x, y)?, alg: None, kid: None, usage: None))
+}
+
+fn p256_material(x: Bytes, y: Bytes) -> Result[PublicMaterial, Error] {
+    if list.len(x) != 32 || list.len(y) != 32 || !p256_on_curve(x, y) {
+        return Error(BadKey)
+    }
+    let mut point: Bytes = list.with_capacity(65)
+    list.push(mut point, 4u8)
+    list.append(mut point, x)
+    list.append(mut point, y)
+    Ok(EcP256Point(take point))
+}
+
+/// Constructs a validated NIST P-384 public key from 48-byte big-endian affine
+/// coordinates `(x, y)` verified to lie on the curve (SEC 1 section 3.2.2.1).
+pub fn p384_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error] {
+    Ok(PublicKey(material: p384_material(x, y)?, alg: None, kid: None, usage: None))
+}
+
+fn p384_material(x: Bytes, y: Bytes) -> Result[PublicMaterial, Error] {
+    if list.len(x) != 48 || list.len(y) != 48 || !p384_on_curve(x, y) {
+        return Error(BadKey)
+    }
+    let mut point: Bytes = list.with_capacity(97)
+    list.push(mut point, 4u8)
+    list.append(mut point, x)
+    list.append(mut point, y)
+    Ok(EcP384Point(take point))
+}
+
+/// Constructs a validated RSA public key from minimal unsigned big-endian
+/// modulus `n` (2048..=8192 bits, odd) and public exponent `e` (odd, >= 3,
+/// at most 4 bytes) per RFC 7518 sections 3.3 and 6.3.1.
+pub fn rsa_key(take n: Bytes, take e: Bytes) -> Result[PublicKey, Error] noalloc {
+    Ok(PublicKey(material: rsa_material(take n, take e)?, alg: None, kid: None, usage: None))
+}
+
+fn rsa_material(take n: Bytes, take e: Bytes) -> Result[PublicMaterial, Error] noalloc {
+    let n_len = list.len(n)
+    let e_len = list.len(e)
+    if n_len < 256 || n_len > 1024 || n[0] == 0 || (n_len == 256 && n[0] < 128u8) {
+        return Error(BadKey)
+    }
+    if (n[n_len - 1] & 1u8) == 0
+        || e_len == 0
+        || e_len > 4
+        || e[0] == 0
+        || (e[e_len - 1] & 1u8) == 0
+        || (e_len == 1 && e[0] < 3u8) {
+        return Error(BadKey)
+    }
+    Ok(RsaPublic(take n, take e))
+}
+
+/// Sets the key id (`kid`) on a `PublicKey`.
+pub fn public_with_kid(take k: PublicKey, take kid: String) -> PublicKey noalloc {
+    let mut out = take k
+    out.kid = Some(take kid)
+    out
+}
+
+/// Pins `alg` on a `PublicKey`, failing with `WrongKey` if `alg` does not belong
+/// to the key's cryptographic family.
+pub fn public_with_alg(take k: PublicKey, alg: Alg) -> Result[PublicKey, Error] noalloc {
+    if alg_family(alg) != material_family(k.material) {
+        return Error(WrongKey)
+    }
+    let mut out = take k
+    out.alg = Some(alg)
+    Ok(take out)
+}
+
+/// Returns the `kid` of `k`, if set.
+pub fn public_kid(k: PublicKey) -> Option[String] {
+    clone(k.kid)
+}
+
+/// Returns the pinned algorithm of `k`, if set.
+pub fn public_alg(k: PublicKey) -> Option[Alg] noalloc {
+    k.alg
+}
+
+/// Returns the cryptographic family of `k`.
+pub fn public_family(k: PublicKey) -> KeyFamily noalloc {
+    material_family(k.material)
+}
+
+/// Returns the JWK `use` field of `k`, if set.
+pub fn public_use(k: PublicKey) -> Option[String] {
+    clone(k.usage)
+}
+
+/// Constructs an `HmacKey` from raw key bytes. Enforces at least 32 bytes
+/// (the RFC 7518 section 3.2 minimum for HS256; HS384 and HS512 enforce 48 and
+/// 64 bytes when pinning, signing, or verifying).
+pub fn hmac_key(take key: Bytes) -> Result[HmacKey, Error] noalloc {
+    if list.len(key) < 32 {
+        return Error(KeyTooShort)
+    }
+    Ok(HmacKey(key: take key, alg: None, kid: None, usage: None))
+}
+
+/// Sets the key id (`kid`) on an `HmacKey`.
+pub fn hmac_with_kid(take k: HmacKey, take kid: String) -> HmacKey noalloc {
+    let mut out = take k
+    out.kid = Some(take kid)
+    out
+}
+
+/// Pins an HMAC algorithm (`Hs256`, `Hs384`, or `Hs512`) on `k`, checking both
+/// algorithm family and the RFC 7518 section 3.2 minimum key size.
+pub fn hmac_with_alg(take k: HmacKey, alg: Alg) -> Result[HmacKey, Error] noalloc {
+    let Some(min_len) = hmac_min_key_len(alg) else {
+        return Error(WrongKey)
+    }
+    if list.len(k.key) < min_len {
+        return Error(KeyTooShort)
+    }
+    let mut out = take k
+    out.alg = Some(alg)
+    Ok(take out)
+}
+
+/// Returns the `kid` of `k`, if set.
+pub fn hmac_kid(k: HmacKey) -> Option[String] {
+    clone(k.kid)
+}
+
+/// Returns the pinned algorithm of `k`, if set.
+pub fn hmac_alg(k: HmacKey) -> Option[Alg] noalloc {
+    k.alg
+}
+
+/// Returns the JWK `use` field of `k`, if set.
+pub fn hmac_use(k: HmacKey) -> Option[String] {
+    clone(k.usage)
+}
+
+/// Builds a `PublicKeys` set from a caller-provided list of keys.
+pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys noalloc {
+    PublicKeys(keys: take keys)
+}
+
+/// Number of usable public keys in `keys`.
+pub fn public_len(keys: PublicKeys) -> u64 noalloc {
+    list.len(keys.keys)
+}
+
+/// Builds an `HmacKeys` set from a caller-provided list of keys.
+pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys noalloc {
+    HmacKeys(keys: take keys)
+}
+
+/// Number of usable HMAC keys in `keys`.
+pub fn hmac_len(keys: HmacKeys) -> u64 noalloc {
+    list.len(keys.keys)
+}
+
+fn opt_eq(m: Option[String], want: String) -> bool noalloc {
+    match view m {
+        Some(v) => v == want,
+        None => false,
+    }
+}
+
+fn find_key_index[T](
+    keys: List[T],
+    kid: Option[String],
+    matches: scoped fn(T, String) -> bool,
+) -> Result[u64, Error] {
+    let n = list.len(keys)
+    let Some(want) = view kid else {
+        return match n {
+            0 => Error(NoKey),
+            1 => Ok(0),
+            _ => Error(AmbiguousKey),
+        }
+    }
+    let mut hit: Option[u64] = None
+    for i in 0 .. n {
+        if matches(keys[i], want) {
+            if hit != None {
+                return Error(AmbiguousKey)
+            }
+            hit = Some(i)
+        }
+    }
+    match hit {
+        Some(i) => Ok(i),
+        None => Error(NoKey),
+    }
+}
+
+/// Looks up the single public key matching `kid`. Returns `NoKey` if none
+/// match and `AmbiguousKey` if more than one key shares `kid`.
+pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error] {
+    let i = find_key_index(
+        keys.keys,
+        Some(clone(kid)),
+        fn(k: PublicKey, want: String) -> bool {
+            opt_eq(k.kid, want)
+        },
+    )?
+    Ok(clone(keys.keys[i]))
+}
+
+/// Filters `keys` by optional `kid`, `alg`, and `use` criteria.
+///
+/// When `alg` is specified, keys whose pinned `alg` differs or whose key family
+/// is incompatible with `alg` are excluded.
+pub fn filter_public(
+    keys: PublicKeys,
+    kid: Option[String],
+    alg: Option[Alg],
+    usage: Option[String],
+) -> PublicKeys {
+    let mut out: List[PublicKey] = list.new()
+    for k in keys.keys {
+        let kid_ok = match view kid {
+            Some(want) => opt_eq(k.kid, want),
+            None => true,
+        }
+        let alg_ok = match alg {
+            Some(want) => {
+                let family_ok = material_family(k.material) == alg_family(want)
+                let pin_ok = k.alg == None || k.alg == Some(want)
+                family_ok && pin_ok
+            },
+            None => true,
+        }
+        let use_ok = match view usage {
+            Some(want) => opt_eq(k.usage, want),
+            None => true,
+        }
+        if kid_ok && alg_ok && use_ok {
+            list.push(mut out, clone(k))
+        }
+    }
+    PublicKeys(keys: take out)
+}
+
+/// Looks up the single HMAC key matching `kid`. Returns `NoKey` if none match
+/// and `AmbiguousKey` if more than one key shares `kid`.
+pub fn find_hmac_by_kid(keys: HmacKeys, kid: String) -> Result[HmacKey, Error] {
+    let i = find_key_index(
+        keys.keys,
+        Some(clone(kid)),
+        fn(k: HmacKey, want: String) -> bool {
+            opt_eq(k.kid, want)
+        },
+    )?
+    Ok(clone(keys.keys[i]))
+}
+
+/// Filters `keys` by optional `kid`, `alg`, and `use` criteria.
+pub fn filter_hmac(
+    keys: HmacKeys,
+    kid: Option[String],
+    alg: Option[Alg],
+    usage: Option[String],
+) -> HmacKeys {
+    let mut out: List[HmacKey] = list.new()
+    for k in keys.keys {
+        let kid_ok = match view kid {
+            Some(want) => opt_eq(k.kid, want),
+            None => true,
+        }
+        let alg_ok = match alg {
+            Some(want) => match hmac_min_key_len(want) {
+                Some(min_len) => {
+                    let pin_ok = k.alg == None || k.alg == Some(want)
+                    pin_ok && list.len(k.key) >= min_len
+                },
+                None => false,
+            },
+            None => true,
+        }
+        let use_ok = match view usage {
+            Some(want) => opt_eq(k.usage, want),
+            None => true,
+        }
+        if kid_ok && alg_ok && use_ok {
+            list.push(mut out, clone(k))
+        }
+    }
+    HmacKeys(keys: take out)
+}
+
+pkg fn select_public_key(keys: PublicKeys, kid: Option[String]) -> Result[PublicKey, Error] {
+    let i = find_key_index(
+        keys.keys,
+        kid,
+        fn(k: PublicKey, want: String) -> bool {
+            opt_eq(k.kid, want)
+        },
+    )?
+    Ok(clone(keys.keys[i]))
+}
+
+pkg fn select_hmac_key(keys: HmacKeys, kid: Option[String]) -> Result[HmacKey, Error] {
+    let i = find_key_index(
+        keys.keys,
+        kid,
+        fn(k: HmacKey, want: String) -> bool {
+            opt_eq(k.kid, want)
+        },
+    )?
+    Ok(clone(keys.keys[i]))
+}
+
+fn admit_key(alg: Alg, kind: KeyFamily, pin: Option[Alg]) -> Result[(), Error] noalloc {
+    if alg_family(alg) != kind || (pin != None && pin != Some(alg)) {
+        Error(WrongKey)
+    } else {
+        Ok(())
+    }
+}
+
+pkg fn verify_public_bytes(
+    k: PublicKey,
+    alg: Alg,
+    signing_input: Bytes,
+    signature: Bytes,
+) -> Result[bool, Error] noalloc {
+    admit_key(alg, material_family(k.material), k.alg)?
+    Ok(
+        match view k.material {
+            EdPoint(x) => list.len(signature) == 64 && ed25519.verify(x, signing_input, signature),
+            EcP256Point(
+                point,
+            ) => list.len(signature) == 64 && p256.verify(point, signing_input, signature),
+            EcP384Point(
+                point,
+            ) => list.len(signature) == 96 && p384.verify(point, signing_input, signature),
+            RsaPublic(n, e) => if list.len(signature) != list.len(n) {
+                false
+            } else {
+                match alg {
+                    Rs256 => rsa.verify_pkcs1_sha256(n, e, signing_input, signature),
+                    Ps256 => rsa.verify_pss_sha256(n, e, signing_input, signature),
+                    _ => false,
+                }
+            },
+        },
+    )
+}
+
+pkg fn sign_hmac_bytes(k: HmacKey, alg: Alg, signing_input: Bytes) -> Result[Bytes, Error] {
+    let Some(min_len) = hmac_min_key_len(alg) else {
+        return Error(WrongKey)
+    }
+    admit_key(alg, Mac, k.alg)?
+    if list.len(k.key) < min_len {
+        return Error(KeyTooShort)
+    }
+    match alg {
+        Hs256 => {
+            let tag = std.hmac.sha256(k.key, signing_input)
+            let mut out: Bytes = list.with_capacity(32)
+            let _ = bytebuf.append_inline(mut out, tag, 0, 32)
+            Ok(take out)
+        },
+        Hs384 => {
+            let tag = std.hmac.sha384(k.key, signing_input)
+            let mut out: Bytes = list.with_capacity(48)
+            let _ = bytebuf.append_inline(mut out, tag, 0, 48)
+            Ok(take out)
+        },
+        Hs512 => {
+            let tag = std.hmac.sha512(k.key, signing_input)
+            let mut out: Bytes = list.with_capacity(64)
+            let _ = bytebuf.append_inline(mut out, tag, 0, 64)
+            Ok(take out)
+        },
+        _ => Error(WrongKey),
+    }
+}
+
+pkg fn verify_hmac_bytes(
+    k: HmacKey,
+    alg: Alg,
+    signing_input: Bytes,
+    signature: Bytes,
+) -> Result[bool, Error] {
+    let expected = sign_hmac_bytes(k, alg, signing_input)?
+    Ok(std.hmac.equal(expected, signature))
+}
+
+// --- JSON / RFC 7517 JWK & JWKS parsing ---
+pkg fn json_fault(take _e: std.json.Error) -> Error noalloc {
+    Malformed(Json)
+}
+
+pkg fn object_start(s: String) -> bool noalloc {
+    let b = string.as_bytes(s)
+    let n = list.len(b)
+    let mut i: u64 = 0
+    while i < n && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r') {
+        i += 1
+    }
+    i < n && b[i] == b'{'
+}
+
+pkg fn decode_object[T](
+    text: String,
+    read: scoped fn(String, mut std.json.Cursor) -> Result[T, std.json.Error],
+) -> Result[T, Error] {
+    if !object_start(text) {
+        return Error(Malformed(NotObject))
+    }
+    let _ = std.json.size(text) ?=> json_fault
+    Ok(std.json.decode(text, read) ?=> json_fault)
+}
+
+pkg fn read_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
+    let mut text = string.new()
+    std.json.read_string(mut text, s, mut c)?
+    Ok(take text)
+}
+
+pkg fn text_list(s: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
+    let mut texts: List[String] = list.new()
+    std.json.list_of(mut texts, s, mut c, read_text)?
+    Ok(take texts)
+}
+
+type JwkSeen {
+    kty: Option[String],
+    crv: Option[String],
+    alg: Option[String],
+    usage: Option[String],
+    ops: Option[List[String]],
+    kid: Option[String],
+    x: Option[String],
+    y: Option[String],
+    n: Option[String],
+    e: Option[String],
+    k: Option[String],
+    private: bool,
+    dup: bool,
+    names: std.set.Set[String],
+}
+
+fn read_jwk_seen(s: String, mut c: std.json.Cursor) -> Result[JwkSeen, std.json.Error] {
+    let seed = JwkSeen(
+        kty: None,
+        crv: None,
+        alg: None,
+        usage: None,
+        ops: None,
+        kid: None,
+        x: None,
+        y: None,
+        n: None,
+        e: None,
+        k: None,
+        private: false,
+        dup: false,
+        names: std.set.new(),
+    )
+    std.json.record_of(
+        s,
+        mut c,
+        take seed,
+        fn(
+            key: String,
+            input: String,
+            mut v: std.json.Cursor,
+            mut j: JwkSeen,
+        ) -> Result[(), std.json.Error] {
+            if !std.set.insert(mut j.names, clone(key)) {
+                j.dup = true
+            }
+            if key == "kty" {
+                j.kty = Some(read_text(input, mut v)?)
+            } else if key == "crv" {
+                j.crv = Some(read_text(input, mut v)?)
+            } else if key == "alg" {
+                j.alg = Some(read_text(input, mut v)?)
+            } else if key == "use" {
+                j.usage = Some(read_text(input, mut v)?)
+            } else if key == "key_ops" {
+                j.ops = Some(text_list(input, mut v)?)
+            } else if key == "kid" {
+                j.kid = Some(read_text(input, mut v)?)
+            } else if key == "x" {
+                j.x = Some(read_text(input, mut v)?)
+            } else if key == "y" {
+                j.y = Some(read_text(input, mut v)?)
+            } else if key == "n" {
+                j.n = Some(read_text(input, mut v)?)
+            } else if key == "e" {
+                j.e = Some(read_text(input, mut v)?)
+            } else if key == "k" {
+                j.k = Some(read_text(input, mut v)?)
+            } else if key == "d"
+                || key == "p"
+                || key == "q"
+                || key == "dp"
+                || key == "dq"
+                || key == "qi"
+                || key == "oth" {
+                j.private = true
+                std.json.skip_value(input, mut v)?
+            } else {
+                std.json.skip_value(input, mut v)?
+            }
+            Ok(())
+        },
+    )
+}
+
+fn decode_b64_member(m: Option[String]) -> Result[Bytes, Error] {
+    match view m {
+        Some(text) => {
+            if string.byte_len(text) == 0 {
+                return Error(BadKey)
+            }
+            let mut b: Bytes = list.new()
+            if !std.base64.decode_url(mut b, string.as_bytes(text), false) {
+                return Error(BadKey)
+            }
+            Ok(take b)
+        },
+        None => Error(BadKey),
+    }
+}
+
+fn check_b64_member(m: Option[String]) -> Result[String, Error] {
+    match view m {
+        Some(text) => {
+            if string.byte_len(text) == 0 {
+                return Error(BadKey)
+            }
+            let mut b: Bytes = list.new()
+            if !std.base64.decode_url(mut b, string.as_bytes(text), false) {
+                return Error(BadKey)
+            }
+            Ok(clone(text))
+        },
+        None => Error(BadKey),
+    }
+}
+
+fn check_key_ops(usage: Option[String], ops: List[String]) -> Result[(), Error] {
+    let sig = opt_eq(usage, "sig")
+    let enc = opt_eq(usage, "enc")
+    let mut names: std.set.Set[String] = std.set.new()
+    for op in ops {
+        if !std.set.insert(mut names, clone(op)) {
+            return Error(BadKey)
+        }
+        if sig && op != "sign" && op != "verify" {
+            return Error(BadKey)
+        }
+        if enc
+            && op != "encrypt"
+            && op != "decrypt"
+            && op != "wrapKey"
+            && op != "unwrapKey"
+            && op != "deriveKey"
+            && op != "deriveBits" {
+            return Error(BadKey)
+        }
+    }
+    Ok(())
+}
+
+fn jwk_policy(j: JwkSeen, public_only: bool) -> Result[Option[Option[Alg]], Error] {
+    if j.dup {
+        return Error(Malformed(Duplicate))
+    }
+    if j.private {
+        return Error(PrivateKey)
+    }
+    let Some(kind) = view j.kty else {
+        return Error(BadKey)
+    }
+    if public_only && kind == "oct" {
+        return Error(UnsupportedKey)
+    }
+    if let Some(list_ops) = view j.ops {
+        check_key_ops(j.usage, list_ops)?
+        if !list.contains(list_ops, "verify") {
+            return Ok(None)
+        }
+    }
+    if j.usage != None && !opt_eq(j.usage, "sig") {
+        return Ok(None)
+    }
+    match view j.alg {
+        Some(name) => match parse_alg(name) {
+            Some(a) => Ok(Some(Some(a))),
+            None => Ok(None),
+        },
+        None => Ok(Some(None)),
+    }
+}
+
+fn jwk_public_key(take j: JwkSeen, pin: Option[Alg]) -> Result[Option[PublicKey], Error] {
+    let JwkSeen(
+        kty: kty,
+        crv: crv,
+        alg: _,
+        usage: usage,
+        ops: _,
+        kid: kid,
+        x: x,
+        y: y,
+        n: n,
+        e: e,
+        k: _,
+        private: _,
+        dup: _,
+        names: _,
+    ) = take j
+    let material = if opt_eq(kty, "RSA") {
+        rsa_material(decode_b64_member(n)?, decode_b64_member(e)?)?
+    } else if opt_eq(kty, "EC") && opt_eq(crv, "P-256") {
+        p256_material(decode_b64_member(x)?, decode_b64_member(y)?)?
+    } else if opt_eq(kty, "EC") && opt_eq(crv, "P-384") {
+        p384_material(decode_b64_member(x)?, decode_b64_member(y)?)?
+    } else if opt_eq(kty, "OKP") && opt_eq(crv, "Ed25519") {
+        ed25519_material(decode_b64_member(x)?)?
+    } else {
+        return Ok(None)
+    }
+    match pin {
+        Some(a) if alg_family(a) != material_family(material) => return Error(BadKey),
+        _ => {},
+    }
+    Ok(Some(PublicKey(material: take material, alg: pin, kid: take kid, usage: take usage)))
+}
+
+fn jwk_public_usable(take j: JwkSeen) -> Result[Option[PublicKey], Error] {
+    let Some(pin) = jwk_policy(j, true)? else {
+        return Ok(None)
+    }
+    jwk_public_key(take j, pin)
+}
+
+fn jwk_hmac_usable(take j: JwkSeen) -> Result[Option[HmacKey], Error] {
+    let Some(pin) = jwk_policy(j, false)? else {
+        return Ok(None)
+    }
+    if !opt_eq(j.kty, "oct") {
+        return Ok(None)
+    }
+    let JwkSeen(
+        kty: _,
+        crv: _,
+        alg: _,
+        usage: usage,
+        ops: _,
+        kid: kid,
+        x: _,
+        y: _,
+        n: _,
+        e: _,
+        k: k,
+        private: _,
+        dup: _,
+        names: _,
+    ) = take j
+    let raw = decode_b64_member(k)?
+    let min_len = match pin {
+        Some(a) => match hmac_min_key_len(a) {
+            Some(minimum) => minimum,
+            None => return Error(BadKey),
+        },
+        None => 32,
+    }
+    if list.len(raw) < min_len {
+        return Error(KeyTooShort)
+    }
+    Ok(Some(HmacKey(key: take raw, alg: pin, kid: take kid, usage: take usage)))
+}
+
+fn read_jwk[T](
+    text: String,
+    decode: scoped fn(take JwkSeen) -> Result[Option[T], Error],
+) -> Result[T, Error] {
+    if string.byte_len(text) > MAX_JWKS {
+        return Error(Malformed(Size))
+    }
+    let seen = decode_object(text, read_jwk_seen)?
+    let usable = decode(take seen)?
+    match take usable {
+        Some(take k) => Ok(take k),
+        None => Error(UnsupportedKey),
+    }
+}
+
+/// Parses one public JWK (`RSA`, `EC` P-256 / P-384, or `OKP` Ed25519).
+///
+/// An `"oct"` key or a key for another use/algorithm returns `UnsupportedKey`;
+/// private key members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`) return `PrivateKey`.
+pub fn parse_public_jwk(text: String) -> Result[PublicKey, Error] {
+    read_jwk(text, jwk_public_usable)
+}
+
+/// Parses one symmetric HMAC JWK (`"oct"`). Enforces RFC 7518 section 3.2
+/// minimum key lengths (32 / 48 / 64 bytes).
+pub fn parse_hmac_jwk(text: String) -> Result[HmacKey, Error] {
+    read_jwk(text, jwk_hmac_usable)
+}
+
+type SetSeen {
+    keys: Option[List[JwkSeen]],
+    dup: bool,
+    names: std.set.Set[String],
+}
+
+fn read_set_seen(s: String, mut c: std.json.Cursor) -> Result[SetSeen, std.json.Error] {
+    let seed = SetSeen(keys: None, dup: false, names: std.set.new())
+    std.json.record_of(
+        s,
+        mut c,
+        take seed,
+        fn(
+            key: String,
+            input: String,
+            mut v: std.json.Cursor,
+            mut st: SetSeen,
+        ) -> Result[(), std.json.Error] {
+            if !std.set.insert(mut st.names, clone(key)) {
+                st.dup = true
+            }
+            if key == "keys" {
+                let mut keys: List[JwkSeen] = list.new()
+                std.json.list_of(mut keys, input, mut v, read_jwk_seen)?
+                st.keys = Some(take keys)
+            } else {
+                std.json.skip_value(input, mut v)?
+            }
+            Ok(())
+        },
+    )
+}
+
+fn read_jwks[T](
+    text: String,
+    decode: scoped fn(take JwkSeen) -> Result[Option[T], Error],
+) -> Result[List[T], Error] {
+    if string.byte_len(text) > MAX_JWKS {
+        return Error(Malformed(Size))
+    }
+    let seen = decode_object(text, read_set_seen)?
+    let SetSeen(keys: raw, dup: dup, names: _) = take seen
+    if dup {
+        return Error(Malformed(Duplicate))
+    }
+    let Some(take raw_keys) = take raw else {
+        return Error(BadKey)
+    }
+    let mut keys: List[T] = list.new()
+    for take j in take raw_keys {
+        let usable = decode(take j)?
+        match take usable {
+            Some(take k) => list.push(mut keys, take k),
+            None => {},
+        }
+    }
+    Ok(take keys)
+}
+
+/// Parses a public JWK Set (`{"keys": [...]}`). Keys not usable for JWS
+/// verification are skipped per RFC 7517 section 5; any malformed, private, or
+/// `"oct"` key rejects the whole set.
+pub fn parse_public_jwks(text: String) -> Result[PublicKeys, Error] {
+    Ok(PublicKeys(keys: read_jwks(text, jwk_public_usable)?))
+}
+
+/// Parses an HMAC JWK Set (`{"keys": [...]}`), retaining usable `"oct"` keys
+/// and skipping public keys. Any malformed or private key rejects the set.
+pub fn parse_hmac_jwks(text: String) -> Result[HmacKeys, Error] {
+    Ok(HmacKeys(keys: read_jwks(text, jwk_hmac_usable)?))
+}
+
+// --- RFC 7638 JWK Thumbprints ---
+fn b64url_string(b: Bytes) -> String {
+    let mut out = string.new()
+    std.base64.encode_url(mut out, b, false)
+    out
+}
+
+fn sha256_b64url(s: String) -> String {
+    let digest = std.sha256.hash(string.as_bytes(s))
+    let mut raw: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut raw, digest, 0, 32)
+    b64url_string(raw)
+}
+
+fn canonical_rsa(e: String, n: String) -> String {
+    let mut out = string.from("{\"e\":")
+    std.json.push_quoted(mut out, e)
+    string.push(mut out, ",\"kty\":\"RSA\",\"n\":")
+    std.json.push_quoted(mut out, n)
+    string.push(mut out, "}")
+    out
+}
+
+fn canonical_ec(crv: String, x: String, y: String) -> String {
+    let mut out = string.from("{\"crv\":")
+    std.json.push_quoted(mut out, crv)
+    string.push(mut out, ",\"kty\":\"EC\",\"x\":")
+    std.json.push_quoted(mut out, x)
+    string.push(mut out, ",\"y\":")
+    std.json.push_quoted(mut out, y)
+    string.push(mut out, "}")
+    out
+}
+
+fn canonical_okp(crv: String, x: String) -> String {
+    let mut out = string.from("{\"crv\":")
+    std.json.push_quoted(mut out, crv)
+    string.push(mut out, ",\"kty\":\"OKP\",\"x\":")
+    std.json.push_quoted(mut out, x)
+    string.push(mut out, "}")
+    out
+}
+
+fn canonical_oct(k: String) -> String {
+    let mut out = string.from("{\"k\":")
+    std.json.push_quoted(mut out, k)
+    string.push(mut out, ",\"kty\":\"oct\"}")
+    out
+}
+
+/// Builds the RFC 7638 / RFC 8037 canonical JWK JSON representation (required
+/// members only, lexicographically sorted, no whitespace) from a JWK JSON object.
+///
+/// Supports `"RSA"`, `"EC"`, `"OKP"`, and `"oct"` key types. Optional and
+/// private members are ignored per RFC 7638 section 3.2.
+pub fn canonical_jwk_json(jwk_json: String) -> Result[String, Error] {
+    if string.byte_len(jwk_json) > MAX_JWKS {
+        return Error(Malformed(Size))
+    }
+    let seen = decode_object(jwk_json, read_jwk_seen)?
+    if seen.dup {
+        return Error(Malformed(Duplicate))
+    }
+    let Some(kty) = view seen.kty else {
+        return Error(BadKey)
+    }
+    if kty == "RSA" {
+        let e = check_b64_member(seen.e)?
+        let n = check_b64_member(seen.n)?
+        Ok(canonical_rsa(e, n))
+    } else if kty == "EC" {
+        let Some(crv) = view seen.crv else {
+            return Error(BadKey)
+        }
+        if string.byte_len(crv) == 0 {
+            return Error(BadKey)
+        }
+        let x = check_b64_member(seen.x)?
+        let y = check_b64_member(seen.y)?
+        Ok(canonical_ec(clone(crv), x, y))
+    } else if kty == "OKP" {
+        let Some(crv) = view seen.crv else {
+            return Error(BadKey)
+        }
+        if string.byte_len(crv) == 0 {
+            return Error(BadKey)
+        }
+        let x = check_b64_member(seen.x)?
+        Ok(canonical_okp(clone(crv), x))
+    } else if kty == "oct" {
+        let k = check_b64_member(seen.k)?
+        Ok(canonical_oct(k))
+    } else {
+        Error(UnsupportedKey)
+    }
+}
+
+/// Computes the RFC 7638 SHA-256 JWK Thumbprint (unpadded base64url) of a JWK
+/// JSON document.
+pub fn thumbprint_jwk(jwk_json: String) -> Result[String, Error] {
+    let canon = canonical_jwk_json(jwk_json)?
+    Ok(sha256_b64url(canon))
+}
+
+/// Computes the RFC 7638 SHA-256 JWK Thumbprint (unpadded base64url) of a
+/// validated `PublicKey`.
+pub fn thumbprint_public(k: PublicKey) -> String {
+    let canon = match view k.material {
+        EdPoint(x) => canonical_okp("Ed25519", b64url_string(x)),
+        EcP256Point(
+            pt,
+        ) => canonical_ec(
+            "P-256",
+            b64url_string(list.slice(pt, 1, 33)),
+            b64url_string(list.slice(pt, 33, 65)),
+        ),
+        EcP384Point(
+            pt,
+        ) => canonical_ec(
+            "P-384",
+            b64url_string(list.slice(pt, 1, 49)),
+            b64url_string(list.slice(pt, 49, 97)),
+        ),
+        RsaPublic(n, e) => canonical_rsa(b64url_string(e), b64url_string(n)),
+    }
+    sha256_b64url(canon)
+}
+
+/// Computes the RFC 7638 SHA-256 JWK Thumbprint (unpadded base64url) of an
+/// `HmacKey`.
+pub fn thumbprint_hmac(k: HmacKey) -> String {
+    sha256_b64url(canonical_oct(b64url_string(k.key)))
+}

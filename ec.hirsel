@@ -1,0 +1,181 @@
+//! SEC 1 v2.0 section 3.2.2.1 curve point validation for NIST P-256 and P-384.
+//!
+//! Both curves use `a = -3` and prime order `n`, so a pair of field elements
+//! `(x, y)` with `0 <= x < p` and `0 <= y < p` represents a valid public key
+//! if and only if `y^2 + 3x = x^3 + b (mod p)`. `(0, 0)` never satisfies this
+//! equation because `b != 0 (mod p)`.
+
+// P-256 field elements are eight 32-bit limbs, least significant first.
+const P256_P: Inline[u64, 8] = [0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff]
+
+const P256_B: Inline[
+    u64,
+    8,
+] = [0x27d2604b, 0x3bce3c3e, 0xcc53b0f6, 0x651d06b0, 0x769886bc, 0xb3ebbd55, 0xaa3a93e7, 0x5ac635d8]
+
+fn p256_limbs(b: Bytes) -> Inline[u64, 8] noalloc {
+    let mut out: Inline[u64, 8] = [0; 8]
+    for i in 0u64 .. 8 {
+        let mut limb = 0u64
+        for j in 0u64 .. 4 {
+            let byte: u64 = int.widen(b[(7 - i) * 4 + j])
+            limb = (limb << 8) | byte
+        }
+        out[i] = limb
+    }
+    out
+}
+
+fn p256_below_p(a: Inline[u64, 8]) -> bool noalloc {
+    for i in 0u64 .. 8 {
+        if a[7 - i] != P256_P[7 - i] {
+            return a[7 - i] < P256_P[7 - i]
+        }
+    }
+    false
+}
+
+fn p256_add(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] noalloc {
+    let mut sum: Inline[u64, 8] = [0; 8]
+    let mut carry = 0u64
+    for i in 0u64 .. 8 {
+        let limb = a[i] + b[i] + carry
+        sum[i] = limb & 0xffffffff
+        carry = limb >> 32
+    }
+    if carry == 0 && p256_below_p(sum) {
+        return sum
+    }
+    let mut borrow = 0u64
+    for i in 0u64 .. 8 {
+        let limb = (1u64 << 32) + sum[i] - P256_P[i] - borrow
+        sum[i] = limb & 0xffffffff
+        borrow = 1 - (limb >> 32)
+    }
+    sum
+}
+
+fn p256_mul(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] noalloc {
+    let mut out: Inline[u64, 8] = [0; 8]
+    for i in 0u64 .. 256 {
+        let bit = 255 - i
+        out = p256_add(out, out)
+        if ((b[bit / 32] >> (bit % 32)) & 1) == 1 {
+            out = p256_add(out, a)
+        }
+    }
+    out
+}
+
+fn p256_on_curve(x: Bytes, y: Bytes) -> bool noalloc {
+    let fx = p256_limbs(x)
+    let fy = p256_limbs(y)
+    if !p256_below_p(fx) || !p256_below_p(fy) {
+        return false
+    }
+    let left = p256_add(p256_add(p256_mul(fy, fy), fx), p256_add(fx, fx))
+    let right = p256_add(p256_mul(p256_mul(fx, fx), fx), P256_B)
+    left == right
+}
+
+// P-384 field elements are twelve 32-bit limbs, least significant first.
+const P384_P: Inline[
+    u64,
+    12,
+] = [
+    0xffffffff,
+    0x00000000,
+    0x00000000,
+    0xffffffff,
+    0xfffffffe,
+    0xffffffff,
+    0xffffffff,
+    0xffffffff,
+    0xffffffff,
+    0xffffffff,
+    0xffffffff,
+    0xffffffff,
+]
+
+const P384_B: Inline[
+    u64,
+    12,
+] = [
+    0xd3ec2aef,
+    0x2a85c8ed,
+    0x8a2ed19d,
+    0xc656398d,
+    0x5013875a,
+    0x0314088f,
+    0xfe814112,
+    0x181d9c6e,
+    0xe3f82d19,
+    0x988e056b,
+    0xe23ee7e4,
+    0xb3312fa7,
+]
+
+fn p384_limbs(b: Bytes) -> Inline[u64, 12] noalloc {
+    let mut out: Inline[u64, 12] = [0; 12]
+    for i in 0u64 .. 12 {
+        let mut limb = 0u64
+        for j in 0u64 .. 4 {
+            let byte: u64 = int.widen(b[(11 - i) * 4 + j])
+            limb = (limb << 8) | byte
+        }
+        out[i] = limb
+    }
+    out
+}
+
+fn p384_below_p(a: Inline[u64, 12]) -> bool noalloc {
+    for i in 0u64 .. 12 {
+        if a[11 - i] != P384_P[11 - i] {
+            return a[11 - i] < P384_P[11 - i]
+        }
+    }
+    false
+}
+
+fn p384_add(a: Inline[u64, 12], b: Inline[u64, 12]) -> Inline[u64, 12] noalloc {
+    let mut sum: Inline[u64, 12] = [0; 12]
+    let mut carry = 0u64
+    for i in 0u64 .. 12 {
+        let limb = a[i] + b[i] + carry
+        sum[i] = limb & 0xffffffff
+        carry = limb >> 32
+    }
+    if carry == 0 && p384_below_p(sum) {
+        return sum
+    }
+    let mut borrow = 0u64
+    for i in 0u64 .. 12 {
+        let limb = (1u64 << 32) + sum[i] - P384_P[i] - borrow
+        sum[i] = limb & 0xffffffff
+        borrow = 1 - (limb >> 32)
+    }
+    sum
+}
+
+fn p384_mul(a: Inline[u64, 12], b: Inline[u64, 12]) -> Inline[u64, 12] noalloc {
+    let mut out: Inline[u64, 12] = [0; 12]
+    for i in 0u64 .. 384 {
+        let bit = 383 - i
+        out = p384_add(out, out)
+        if ((b[bit / 32] >> (bit % 32)) & 1) == 1 {
+            out = p384_add(out, a)
+        }
+    }
+    out
+}
+
+fn p384_on_curve(x: Bytes, y: Bytes) -> bool noalloc {
+    let fx = p384_limbs(x)
+    let fy = p384_limbs(y)
+    if !p384_below_p(fx) || !p384_below_p(fy) {
+        return false
+    }
+    let left = p384_add(p384_add(p384_mul(fy, fy), fx), p384_add(fx, fx))
+    let right = p384_add(p384_mul(p384_mul(fx, fx), fx), P384_B)
+    left == right
+}

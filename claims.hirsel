@@ -1,0 +1,335 @@
+//! RFC 7519 registered JWT claims and deterministic, zero-authority validation.
+//!
+//! Callers supply explicit `now_unix_secs` — this module never reads an ambient
+//! clock. `leeway_secs` is applied with saturating arithmetic so extreme claim
+//! timestamps can never overflow.
+
+/// Registered claims extracted from a verified JWT JSON payload, together with
+/// the complete payload JSON text for custom claim parsing.
+pub type Claims: key + send {
+    iss: Option[String],
+    sub: Option[String],
+    aud: List[String],
+    has_aud: bool,
+    exp: Option[u64],
+    nbf: Option[u64],
+    iat: Option[u64],
+    jti: Option[String],
+    json: String,
+}
+
+/// Explicit JWT verification and claims validation policy.
+///
+/// Use `options(alg, now_unix_secs)` for secure defaults:
+/// - `require_exp: true`
+/// - `validate_exp: true`, `validate_nbf: true`, `validate_iat: true`
+/// - `leeway_secs: 0`
+/// - `reject_unexpected_aud: true` (RFC 7519 section 4.1.3)
+pub type ValidationOptions: send {
+    allowed_algs: jwk.Allow,
+    now_unix_secs: u64,
+    leeway_secs: u64,
+    expected_iss: List[String],
+    expected_aud: List[String],
+    expected_sub: Option[String],
+    required_claims: List[jwk.Claim],
+    require_exp: bool,
+    validate_exp: bool,
+    validate_nbf: bool,
+    validate_iat: bool,
+    reject_unexpected_aud: bool,
+}
+
+/// Constructs secure default `ValidationOptions` allowing only `alg` at
+/// explicit timestamp `now_unix_secs`.
+pub fn options(alg: jwk.Alg, now_unix_secs: u64) -> ValidationOptions {
+    options_allow(jwk.allow(alg), now_unix_secs)
+}
+
+/// Constructs secure default `ValidationOptions` with an explicit algorithm
+/// allow-list at `now_unix_secs`.
+pub fn options_allow(take accept: jwk.Allow, now_unix_secs: u64) -> ValidationOptions {
+    ValidationOptions(
+        allowed_algs: take accept,
+        now_unix_secs: now_unix_secs,
+        leeway_secs: 0,
+        expected_iss: list.new(),
+        expected_aud: list.new(),
+        expected_sub: None,
+        required_claims: list.new(),
+        require_exp: true,
+        validate_exp: true,
+        validate_nbf: true,
+        validate_iat: true,
+        reject_unexpected_aud: true,
+    )
+}
+
+/// Sets clock-skew tolerance in seconds.
+pub fn with_leeway(take opts: ValidationOptions, leeway_secs: u64) -> ValidationOptions noalloc {
+    let mut out = take opts
+    out.leeway_secs = leeway_secs
+    out
+}
+
+/// Requires `iss` to match `iss`.
+pub fn with_iss(take opts: ValidationOptions, take iss: String) -> ValidationOptions {
+    let mut out = take opts
+    let mut allowed: List[String] = list.new()
+    list.push(mut allowed, take iss)
+    out.expected_iss = take allowed
+    out
+}
+
+/// Requires `iss` to match one of `issuers`.
+pub fn with_iss_any(
+    take opts: ValidationOptions,
+    take issuers: List[String],
+) -> ValidationOptions noalloc {
+    let mut out = take opts
+    out.expected_iss = take issuers
+    out
+}
+
+/// Requires `aud` to contain `aud`.
+pub fn with_aud(take opts: ValidationOptions, take aud: String) -> ValidationOptions {
+    let mut out = take opts
+    let mut allowed: List[String] = list.new()
+    list.push(mut allowed, take aud)
+    out.expected_aud = take allowed
+    out
+}
+
+/// Requires `aud` to intersect with at least one entry in `audiences`.
+pub fn with_aud_any(
+    take opts: ValidationOptions,
+    take audiences: List[String],
+) -> ValidationOptions noalloc {
+    let mut out = take opts
+    out.expected_aud = take audiences
+    out
+}
+
+/// Requires `sub` to equal `sub`.
+pub fn with_sub(take opts: ValidationOptions, take sub: String) -> ValidationOptions noalloc {
+    let mut out = take opts
+    out.expected_sub = Some(take sub)
+    out
+}
+
+/// Sets the list of registered claims that must be present on the token.
+pub fn with_required(
+    take opts: ValidationOptions,
+    take req: List[jwk.Claim],
+) -> ValidationOptions noalloc {
+    let mut out = take opts
+    out.required_claims = take req
+    out
+}
+
+type ClaimsSeen {
+    iss: Option[String],
+    sub: Option[String],
+    aud: List[String],
+    has_aud: bool,
+    exp: Option[u64],
+    nbf: Option[u64],
+    iat: Option[u64],
+    jti: Option[String],
+    dup: bool,
+    names: std.set.Set[String],
+}
+
+fn read_aud(s: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
+    if std.json.peek(s, c)? == std.json.JsonString {
+        let mut one: List[String] = list.new()
+        list.push(mut one, jwk.read_text(s, mut c)?)
+        return Ok(take one)
+    }
+    jwk.text_list(s, mut c)
+}
+
+fn read_claims_seen(s: String, mut c: std.json.Cursor) -> Result[ClaimsSeen, std.json.Error] {
+    let seed = ClaimsSeen(
+        iss: None,
+        sub: None,
+        aud: list.new(),
+        has_aud: false,
+        exp: None,
+        nbf: None,
+        iat: None,
+        jti: None,
+        dup: false,
+        names: std.set.new(),
+    )
+    std.json.record_of(
+        s,
+        mut c,
+        take seed,
+        fn(
+            key: String,
+            input: String,
+            mut v: std.json.Cursor,
+            mut m: ClaimsSeen,
+        ) -> Result[(), std.json.Error] {
+            if !std.set.insert(mut m.names, clone(key)) {
+                m.dup = true
+            }
+            if key == "iss" {
+                m.iss = Some(jwk.read_text(input, mut v)?)
+            } else if key == "sub" {
+                m.sub = Some(jwk.read_text(input, mut v)?)
+            } else if key == "aud" {
+                m.has_aud = true
+                m.aud = read_aud(input, mut v)?
+            } else if key == "exp" {
+                m.exp = Some(std.json.read_u64(input, mut v)?)
+            } else if key == "nbf" {
+                m.nbf = Some(std.json.read_u64(input, mut v)?)
+            } else if key == "iat" {
+                m.iat = Some(std.json.read_u64(input, mut v)?)
+            } else if key == "jti" {
+                m.jti = Some(jwk.read_text(input, mut v)?)
+            } else {
+                std.json.skip_value(input, mut v)?
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Parses a JWT claims JSON object per RFC 7519 section 7.2.
+///
+/// Rejects non-objects, duplicate member names, non-string `iss`/`sub`/`jti`,
+/// malformed `aud` (must be a string or array of strings), and non-`u64`
+/// NumericDate values (`exp`/`nbf`/`iat`).
+pub fn parse(claims_json: String) -> Result[Claims, jwk.Error] {
+    let seen = jwk.decode_object(claims_json, read_claims_seen)?
+    let ClaimsSeen(
+        iss: iss,
+        sub: sub,
+        aud: aud,
+        has_aud: has_aud,
+        exp: exp,
+        nbf: nbf,
+        iat: iat,
+        jti: jti,
+        dup: dup,
+        names: _,
+    ) = take seen
+    if dup {
+        return Error(jwk.Malformed(jwk.Duplicate))
+    }
+    Ok(Claims(
+        iss: take iss,
+        sub: take sub,
+        aud: take aud,
+        has_aud: has_aud,
+        exp: exp,
+        nbf: nbf,
+        iat: iat,
+        jti: take jti,
+        json: clone(claims_json),
+    ))
+}
+
+fn sat_add(a: u64, b: u64) -> u64 noalloc {
+    if a > int.U64_MAX - b {
+        int.U64_MAX
+    } else {
+        a + b
+    }
+}
+
+fn claim_present(c: Claims, claim: jwk.Claim) -> bool noalloc {
+    match claim {
+        jwk.Iss => c.iss != None,
+        jwk.Sub => c.sub != None,
+        jwk.Aud => c.has_aud,
+        jwk.Exp => c.exp != None,
+        jwk.Nbf => c.nbf != None,
+        jwk.Iat => c.iat != None,
+        jwk.Jti => c.jti != None,
+    }
+}
+
+fn any_aud_matches(token_aud: List[String], expected: List[String]) -> bool noalloc {
+    for want in expected {
+        if list.contains(token_aud, want) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates `c` against `opts` using explicit `opts.now_unix_secs`.
+pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noalloc {
+    // 1. Required claims.
+    for req in opts.required_claims {
+        if !claim_present(c, req) {
+            return Error(jwk.MissingClaim(req))
+        }
+    }
+    if opts.require_exp && c.exp == None {
+        return Error(jwk.MissingClaim(jwk.Exp))
+    }
+
+    // 2. Time-based claims (RFC 7519 sections 4.1.4-4.1.6) with saturating clock math.
+    if opts.validate_exp {
+        if let Some(exp) = c.exp {
+            if opts.now_unix_secs >= opts.leeway_secs
+                && exp <= opts.now_unix_secs - opts.leeway_secs {
+                return Error(jwk.Expired)
+            }
+        }
+    }
+    let future = sat_add(opts.now_unix_secs, opts.leeway_secs)
+    if opts.validate_nbf {
+        if let Some(nbf) = c.nbf {
+            if nbf > future {
+                return Error(jwk.NotYetValid)
+            }
+        }
+    }
+    if opts.validate_iat {
+        if let Some(iat) = c.iat {
+            if iat > future {
+                return Error(jwk.NotYetValid)
+            }
+        }
+    }
+
+    // 3. Issuer allow-list.
+    if list.len(opts.expected_iss) > 0 {
+        let Some(have) = view c.iss else {
+            return Error(jwk.MissingClaim(jwk.Iss))
+        }
+        if !list.contains(opts.expected_iss, have) {
+            return Error(jwk.Mismatch(jwk.Iss))
+        }
+    }
+
+    // 4. Subject match.
+    if let Some(want_sub) = view opts.expected_sub {
+        let Some(have_sub) = view c.sub else {
+            return Error(jwk.MissingClaim(jwk.Sub))
+        }
+        if have_sub != want_sub {
+            return Error(jwk.Mismatch(jwk.Sub))
+        }
+    }
+
+    // 5. Audience allow-list (RFC 7519 section 4.1.3).
+    if list.len(opts.expected_aud) > 0 {
+        if !c.has_aud {
+            return Error(jwk.MissingClaim(jwk.Aud))
+        }
+        if !any_aud_matches(c.aud, opts.expected_aud) {
+            return Error(jwk.Mismatch(jwk.Aud))
+        }
+    } else if opts.reject_unexpected_aud && c.has_aud {
+        return Error(jwk.Mismatch(jwk.Aud))
+    }
+
+    Ok(())
+}

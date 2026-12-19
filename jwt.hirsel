@@ -1,0 +1,135 @@
+//! RFC 7519 JSON Web Token verification and signing over `jws`, `claims`, and `jwk`.
+//!
+//! Claims are parsed and validated strictly **after** the protected header is
+//! admitted against `opts.allowed_algs` and the cryptographic signature verifies.
+
+/// A cryptographically verified and claim-validated JWT.
+pub type Jwt: key + send {
+    header: jws.Header,
+    claims: claims.Claims,
+}
+
+fn finish_jwt(take verified: jws.Jws, opts: claims.ValidationOptions) -> Result[Jwt, jwk.Error] {
+    let jws.Jws(header: header, payload: payload) = take verified
+    let text = jws.decode_utf8(take payload)?
+    let parsed = claims.parse(text)?
+    claims.validate(parsed, opts)?
+    Ok(Jwt(header: take header, claims: take parsed))
+}
+
+/// Verifies a compact JWT with a single `jwk.HmacKey` and validates its claims.
+pub fn verify_hmac(
+    token: String,
+    opts: claims.ValidationOptions,
+    key: jwk.HmacKey,
+) -> Result[Jwt, jwk.Error] {
+    let verified = jws.verify_hmac(token, opts.allowed_algs, key)?
+    finish_jwt(take verified, opts)
+}
+
+/// Verifies a compact JWT by selecting a single `jwk.HmacKey` from `keys`
+/// according to the protected header's `kid` (exact single match, or the sole
+/// key when `kid` is absent; never tries multiple keys in turn), then validates
+/// its claims.
+pub fn verify_hmac_set(
+    token: String,
+    opts: claims.ValidationOptions,
+    keys: jwk.HmacKeys,
+) -> Result[Jwt, jwk.Error] {
+    let parts = jws.allowed_compact(token, opts.allowed_algs)?
+    let key = jwk.select_hmac_key(keys, parts.header.kid)?
+    let input = list.slice(string.as_bytes(token), 0, parts.signed_end)
+    let good = jwk.verify_hmac_bytes(key, parts.header.alg, input, parts.signature)?
+    finish_jwt(jws.finish_jws(take parts, good)?, opts)
+}
+
+/// Verifies a compact JWT with a single `jwk.PublicKey` and validates its claims.
+pub fn verify_public(
+    token: String,
+    opts: claims.ValidationOptions,
+    key: jwk.PublicKey,
+) -> Result[Jwt, jwk.Error] {
+    let verified = jws.verify_public(token, opts.allowed_algs, key)?
+    finish_jwt(take verified, opts)
+}
+
+/// Verifies a compact JWT by selecting a single `jwk.PublicKey` from `keys`
+/// according to the protected header's `kid`, then validates its claims.
+pub fn verify_public_set(
+    token: String,
+    opts: claims.ValidationOptions,
+    keys: jwk.PublicKeys,
+) -> Result[Jwt, jwk.Error] {
+    let parts = jws.allowed_compact(token, opts.allowed_algs)?
+    let key = jwk.select_public_key(keys, parts.header.kid)?
+    let input = list.slice(string.as_bytes(token), 0, parts.signed_end)
+    let good = jwk.verify_public_bytes(key, parts.header.alg, input, parts.signature)?
+    finish_jwt(jws.finish_jws(take parts, good)?, opts)
+}
+
+/// Verifies a compact JWT using a caller-supplied verification hook, then
+/// parses and validates its claims.
+pub fn verify_with(
+    token: String,
+    opts: claims.ValidationOptions,
+    verifier: scoped fn(jws.Header, Bytes, Bytes) -> Result[bool, jwk.Error],
+) -> Result[Jwt, jwk.Error] {
+    let verified = jws.verify_with(token, opts.allowed_algs, verifier)?
+    finish_jwt(take verified, opts)
+}
+
+fn build_jwt_header(alg: jwk.Alg, kid: Option[String]) -> Result[String, jwk.Error] {
+    let alg_text = jwk.alg_name(alg)
+    let mut header = string.from("{\"alg\":\"")
+    string.push(mut header, alg_text)
+    string.push(mut header, "\",\"typ\":\"JWT\"")
+    if let Some(kid_val) = view kid {
+        if string.byte_len(kid_val) > jws.MAX_TOKEN {
+            return Error(jwk.Malformed(jwk.Size))
+        }
+        string.push(mut header, ",\"kid\":")
+        std.json.push_quoted(mut header, kid_val)
+    }
+    string.push(mut header, "}")
+    Ok(take header)
+}
+
+/// Signs a validated claims JSON object with a caller-supplied signing hook,
+/// emitting `{"alg":...,"typ":"JWT"}` (plus `"kid"` if provided), and appends
+/// the compact JWT to `out`. On error, `out` is left unchanged.
+pub fn sign_with(
+    alg: jwk.Alg,
+    kid: Option[String],
+    mut out: String,
+    claims_json: String,
+    signer: scoped fn(jwk.Alg, Bytes) -> Result[Bytes, jwk.Error],
+) -> Result[(), jwk.Error] {
+    let header = build_jwt_header(alg, kid)?
+    jws.check_token_size(
+        string.byte_len(header),
+        string.byte_len(claims_json),
+        jws.minimum_signature_len(alg),
+    )?
+    let _ = claims.parse(claims_json)?
+    jws.sign_with(alg, mut out, header, string.as_bytes(claims_json), signer)
+}
+
+/// Signs a validated claims JSON object with `key` under `alg` (`Hs256`,
+/// `Hs384`, or `Hs512`), writing `key`'s `kid` into the protected header if set,
+/// and appends the compact JWT to `out`. On error, `out` is left unchanged.
+pub fn sign_hmac(
+    key: jwk.HmacKey,
+    alg: jwk.Alg,
+    mut out: String,
+    claims_json: String,
+) -> Result[(), jwk.Error] {
+    sign_with(
+        alg,
+        jwk.hmac_kid(key),
+        mut out,
+        claims_json,
+        fn(a: jwk.Alg, input: Bytes) -> Result[Bytes, jwk.Error] {
+            jwk.sign_hmac_bytes(key, a, input)
+        },
+    )
+}

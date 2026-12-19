@@ -1,0 +1,29 @@
+pkg_v1.Package(
+    name: "hirsel.ai/jwt",
+    version: "1.0.0",
+    min_hirsel: "0.5.0",
+    description: Some(
+        "Strict zero-authority RFC 7519 JWT, RFC 7515 JWS, RFC 7517 JWK/JWKS, and RFC 7638 JWK Thumbprint library.",
+    ),
+    topics: Some(["jwt", "jws", "jwk", "jwks", "jose"]),
+    charge: ChargeV1,
+    sources: [
+        ("jwk.hirsel", "jwk"),
+        ("ec.hirsel", "jwk"),
+        ("jws.hirsel", "jws"),
+        ("claims.hirsel", "claims"),
+        ("jwt.hirsel", "jwt"),
+    ],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(
+        sources: [
+            ("laws/jws_laws.hirsel", "laws"),
+            ("laws/claims_laws.hirsel", "laws"),
+            ("laws/jwk_laws.hirsel", "laws"),
+            ("laws/security_laws.hirsel", "laws"),
+        ],
+        root_limit: Some(134217728),
+        grants: [],
+        runs: [],
+    )),
+)
