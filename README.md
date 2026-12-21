@@ -94,7 +94,7 @@ asymmetric signers and verifiers into the strict header/claims pipeline.
 ```sh
 hirsel fmt --check .
 hirsel check .
-hirsel test . --rerun
+hirsel test . --all --rerun
 hirsel pack . -o /tmp/jwt-test.hirselpkg
 hirsel audit . --frozen
 ```
