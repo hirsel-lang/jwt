@@ -91,6 +91,28 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Project Wycheproof (Apache-2.0)
+
+`laws/wycheproof_vectors.hirsel` holds all 401 cases of
+`testvectors_v1/json_web_signature_test.json` and all 26 cases of
+`testvectors_v1/json_web_key_test.json` from
+[C2SP/wycheproof](https://github.com/C2SP/wycheproof/tree/cb2308fa39a7451e03405ef4796d62dc9924d82d)
+at `cb2308fa39a7451e03405ef4796d62dc9924d82d`, reformatted, with the private members of
+asymmetric keys left out. The license is in `laws/LICENSE-WYCHEPROOF`.
+
+* Signature cases 41 of 401 are refused before a signature check because they need an
+  algorithm or key purpose outside this package: RS384, RS512, PS384, PS512, ES512, and
+  keys marked for encryption.
+* Signature cases 372 and 373 are published as valid but contain a character RFC 7515
+  section 2 forbids. They are refused.
+* Signature cases 367 and 370 are published as invalid but repeat valid case 357 byte for
+  byte. They verify.
+* Key case 1 mixes an HMAC and a public key. The public parser refuses the set; the HMAC
+  parser uses its half.
+* Key case 7 has the ROCA weakness, which this package does not detect.
+
+The encryption vectors do not apply: this package has no JWE.
+
 ## JOSE Cookbook
 
 ietf-jose/cookbook 13692b68bfc18b99557a5b1ed311fd5077bfff04, RFC 7520 section 4. Cases 4.1 and 4.4 verify, 4.2 and 4.3 use unsupported PS384 and ES512, and 4.5 needs detached content. Cases 4.6–4.8 require JSON serialization outside this compact API.

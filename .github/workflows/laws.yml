@@ -39,7 +39,12 @@ jobs:
         hirsel.ai/jwt@1/laws/rfc8037_eddsa_vectors
         hirsel.ai/jwt@1/laws/strict_framing_base64url_and_header_attacks
         hirsel.ai/jwt@1/laws/time_boundaries_exp_nbf_iat_and_leeway
-      floors: '{".":18}'
+        hirsel.ai/jwt@1/laws/correctly_tagged_claims_are_refused_for_their_content
+        hirsel.ai/jwt@1/laws/correctly_tagged_headers_are_refused_for_their_content
+        hirsel.ai/jwt@1/laws/every_cut_and_altered_character_is_refused
+        hirsel.ai/jwt@1/laws/wycheproof_json_web_key_sets
+        hirsel.ai/jwt@1/laws/wycheproof_json_web_signature
+      floors: '{".":23}'
       corpus: |-
         . --exact hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
       corpus-required: |-

@@ -1,0 +1,366 @@
+//! Wycheproof JOSE vectors, RFC 7515 / 7519 / 7797 refusal examples, and altered-token laws.
+
+fn check_w(ok: bool, msg: String) {
+    if !ok {
+        fail(clone(msg))
+    }
+}
+
+fn lines(text: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at: u64 = 0
+    while at < string.byte_len(text) {
+        let end = option.unwrap(string.find(text, at, "\n"))
+        list.push(mut out, string.from(string.slice(text, at, end)))
+        at = end + 1
+    }
+    out
+}
+
+type Row {
+    id: String,
+    key: u64,
+    want: String,
+    token: String,
+}
+
+fn row_of(line: String) -> Row {
+    let a = option.unwrap(string.find(line, 0, " "))
+    let b = option.unwrap(string.find(line, a + 1, " "))
+    let c = option.unwrap(string.find(line, b + 1, " "))
+    Row(
+        id: string.from(string.slice(line, 0, a)),
+        key: result.unwrap((int.parse(string.slice(line, a + 1, b)) : Result[u64, ParseError])),
+        want: string.from(string.slice(line, b + 1, c)),
+        token: string.from(string.slice(line, c + 1, string.byte_len(line))),
+    )
+}
+
+fn error_class(e: jwk.Error) -> String {
+    match e {
+        jwk.BadSignature => "signature",
+        jwk.UnsupportedAlg => "alg",
+        jwk.Malformed(jwk.Encoding) => "encoding",
+        _ => "refused",
+    }
+}
+
+fn outcome(take r: Result[jws.Jws, jwk.Error], token: String) -> String {
+    match take r {
+        Error(e) => error_class(e),
+        Ok(verified) => {
+            let first = option.unwrap(string.find(token, 0, "."))
+            let second = option.unwrap(string.find(token, first + 1, "."))
+            let mut payload: Bytes = list.new()
+            let segment = string.slice(token, first + 1, second)
+            check_w(
+                std.base64.decode_url(mut payload, string.as_bytes(segment), false)
+                    && payload == verified.payload,
+                "payload",
+            )
+            "ok"
+        },
+    }
+}
+
+fn every_alg() -> jwk.Allow {
+    jwk.allow_many(
+        jwk.Hs256,
+        [jwk.Hs384, jwk.Hs512, jwk.EdDsa, jwk.Es256, jwk.Es384, jwk.Rs256, jwk.Ps256],
+    )
+}
+
+fn under_key(key: String, token: String) -> String {
+    match jwk.parse_public_jwk(key) {
+        Ok(public) => outcome(jws.verify_public(token, every_alg(), public), token),
+        Error(_) => match jwk.parse_hmac_jwk(key) {
+            Ok(mac) => outcome(jws.verify_hmac(token, every_alg(), mac), token),
+            Error(_) => "key",
+        },
+    }
+}
+
+// Four published results are not followed: 372 and 373 are listed valid with a character
+// RFC 7515 section 2 forbids, and 367 and 370 are listed invalid but repeat valid case 357.
+// "alg" and "key" rows use an algorithm or key purpose this package refuses.
+@test
+fn wycheproof_json_web_signature() -> Result[(), ()] {
+    let keys = lines(wycheproof_vectors.SIGNATURE_KEYS)
+    let mut wrong = string.new()
+    for line in lines(wycheproof_vectors.SIGNATURES) {
+        let row = row_of(line)
+        let got = under_key(keys[row.key], row.token)
+        let matches = got == row.want || (row.want == "refused" && got != "ok" && got != "key")
+        if !matches {
+            string.push(mut wrong, " \(row.id):\(got)/\(row.want)")
+        }
+    }
+    check_w(wrong == "", "tcId:got/want\(wrong)")
+    Ok(())
+}
+
+fn under_set(set: String, token: String) -> String {
+    let mac = match jws.peek_header(token) {
+        Ok(header) => jwk.alg_family(header.alg) == jwk.Mac,
+        Error(_) => false,
+    }
+    let mut opts = claims.options_allow(every_alg(), 0)
+    opts.require_exp = false
+    let result = if mac {
+        match jwk.parse_hmac_jwks(set) {
+            Ok(keys) => jwt.verify_hmac_set(token, opts, keys),
+            Error(_) => return "key",
+        }
+    } else {
+        match jwk.parse_public_jwks(set) {
+            Ok(keys) => jwt.verify_public_set(token, opts, keys),
+            Error(_) => return "key",
+        }
+    }
+    match take result {
+        // These payloads are not claims objects, so a good signature stops there.
+        Ok(_) | Error(jwk.Malformed(jwk.NotObject)) => "valid",
+        Error(_) => "invalid",
+    }
+}
+
+@test
+fn wycheproof_json_web_key_sets() -> Result[(), ()] {
+    let sets = lines(wycheproof_vectors.KEY_SETS)
+    let mut wrong = string.new()
+    for line in lines(wycheproof_vectors.KEY_SET_TOKENS) {
+        let row = row_of(line)
+        let got = under_set(sets[row.key], row.token)
+        // 1: the MAC half of a mixed set never sees the public half.
+        // 7: a structurally valid modulus with the ROCA weakness is not detected.
+        let want = row.want == "valid" || row.id == "1" || row.id == "7"
+        if (got == "valid") != want {
+            string.push(mut wrong, " \(row.id):\(got)")
+        }
+    }
+    check_w(wrong == "", "tcId:got\(wrong)")
+    Ok(())
+}
+
+fn law_key() -> jwk.HmacKey {
+    result
+        .unwrap(jwk.parse_hmac_jwk(
+        "{\"kty\":\"oct\",\"k\":\"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow\"}",
+    ))
+}
+
+// Tags over hand-written segments, bypassing the package's own signing checks.
+fn mac_token(header: Bytes, payload: Bytes) -> String {
+    let mut token = string.new()
+    std.base64.encode_url(mut token, header, false)
+    string.push(mut token, ".")
+    std.base64.encode_url(mut token, payload, false)
+    let mut secret: Bytes = list.new()
+    check_w(
+        std.base64.decode_url(
+            mut secret,
+            string.as_bytes(
+                "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow",
+            ),
+            false,
+        ),
+        "law secret",
+    )
+    let tag = std.hmac.sha256(secret, string.as_bytes(token))
+    let mut signature: Bytes = list.with_capacity(32)
+    let _ = bytebuf.append_inline(mut signature, tag, 0, 32)
+    string.push(mut token, ".")
+    std.base64.encode_url(mut token, signature, false)
+    token
+}
+
+@test
+fn correctly_tagged_headers_are_refused_for_their_content() -> Result[(), ()] {
+    let accept = jwk.allow(jwk.Hs256)
+    check_w(
+        jws.verify_hmac(mac_token(b"{\"alg\":\"HS256\"}", b"x"), accept, law_key())
+            != Error(jwk.BadSignature),
+        "control",
+    )
+    // RFC 7515 section 4.1.11, appendix E, and RFC 7797 section 4.2.
+    for header in [
+        "{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"exp\":1363284000}",
+        "{\"alg\":\"HS256\",\"crit\":[\"http://example.invalid/UNDEFINED\"],\"http://example.invalid/UNDEFINED\":true}",
+        "{\"alg\":\"HS256\",\"b64\":false,\"crit\":[\"b64\"]}",
+        "{\"alg\":\"HS256\",\"b64\":true,\"crit\":[\"b64\"]}",
+        "{\"alg\":\"HS256\",\"crit\":[]}",
+        "{\"alg\":\"HS256\",\"crit\":null}",
+        "{\"alg\":\"HS256\",\"crit\":[\"missing\"]}",
+        "{\"alg\":\"HS256\",\"cr\\u0069t\":[\"exp\"],\"exp\":1}",
+    ] {
+        check_w(
+            jws.verify_hmac(mac_token(string.as_bytes(header), b"x"), accept, law_key())
+                == Error(jwk.UnsupportedCrit),
+            header,
+        )
+    }
+    for header in [
+        "{\"alg\":\"HS256\",\"\\u0061lg\":\"none\"}",
+        "{\"alg\":\"none\",\"alg\":\"HS256\"}",
+        "{\"alg\":\"HS256\",\"kid\":\"a\",\"kid\":\"b\"}",
+        "{\"alg\":\"HS256\",\"x\":1,\"x\":1}",
+        "{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"crit\":[]}",
+    ] {
+        check_w(
+            jws.verify_hmac(mac_token(string.as_bytes(header), b"x"), accept, law_key())
+                == Error(jwk.Malformed(jwk.Duplicate)),
+            header,
+        )
+    }
+    for header in [
+        "{\"alg\":\"HS256\"",
+        "{\"alg\":\"HS256\"}}",
+        "{\"alg\":\"HS256\"} {}",
+        "{\"alg\":\"HS256\",}",
+        "{'alg':'HS256'}",
+        "{\"alg\":[\"HS256\"]}",
+        "{\"alg\":null}",
+        "{\"alg\":\"HS256\",\"kid\":7}",
+        "{\"alg\":\"HS256\",\"typ\":null}",
+        "{\"alg\":\"HS256\",\"kid\":\"\\ud800\"}",
+        "{\"alg\":\"HS256\",\"kid\":\"a\nb\"}",
+        "{\"alg\":\"HS256\",\"b64\":\"false\"}",
+        "{\"alg\":\"HS256\",\"x\":01}",
+    ] {
+        check_w(
+            jws.verify_hmac(mac_token(string.as_bytes(header), b"x"), accept, law_key())
+                == Error(jwk.Malformed(jwk.Json)),
+            header,
+        )
+    }
+    check_w(
+        jws.verify_hmac(mac_token(b"{\"alg\":\"HS256\",\"kid\":\"\xff\"}", b"x"), accept, law_key())
+            == Error(jwk.Malformed(jwk.Utf8)),
+        "header UTF-8",
+    )
+    check_w(
+        jws.verify_hmac(mac_token(b"\xef\xbb\xbf{\"alg\":\"HS256\"}", b"x"), accept, law_key())
+            == Error(jwk.Malformed(jwk.NotObject)),
+        "byte order mark",
+    )
+    for name in ["hs256", "HS256 ", "HS257", "RS1", "ES256K", "Ed25519", "dir", "NONE"] {
+        check_w(
+            jws.verify_hmac(
+                mac_token(string.as_bytes("{\"alg\":\"\(name)\"}"), b"x"),
+                every_alg(),
+                law_key(),
+            )
+                == Error(jwk.UnsupportedAlg),
+            name,
+        )
+    }
+    Ok(())
+}
+
+fn claims_error(payload: Bytes) -> Option[jwk.Error] {
+    match jwt.verify_hmac(
+        mac_token(b"{\"alg\":\"HS256\"}", payload),
+        claims.options(jwk.Hs256, 1000),
+        law_key(),
+    ) {
+        Ok(_) => None,
+        Error(e) => Some(e),
+    }
+}
+
+@test
+fn correctly_tagged_claims_are_refused_for_their_content() -> Result[(), ()] {
+    check_w(claims_error(b"{\"exp\":1001,\"nbf\":1000,\"iat\":1000}") == None, "control")
+    check_w(claims_error(b"{\"exp\":1000}") == Some(jwk.Expired), "at exp")
+    check_w(claims_error(b"{\"exp\":0}") == Some(jwk.Expired), "epoch exp")
+    check_w(claims_error(b"{\"exp\":2000,\"nbf\":1001}") == Some(jwk.NotYetValid), "before nbf")
+    check_w(claims_error(b"{\"exp\":18446744073709551615}") == None, "largest exp")
+    for payload in [
+        b"{\"exp\":18446744073709551616}",
+        b"{\"exp\":2000,\"nbf\":-1}",
+        b"{\"exp\":null}",
+        b"{\"exp\":2000}\x00",
+        b"{\"exp\":2000}{\"exp\":2000}",
+        b"{\"exp\":2000,\"aud\":[null]}",
+        b"{\"exp\":2000,\"iss\":null}",
+    ] {
+        check_w(claims_error(payload) == Some(jwk.Malformed(jwk.Json)), "malformed claims")
+    }
+    check_w(claims_error(b"") == Some(jwk.Malformed(jwk.NotObject)), "empty claims")
+    check_w(
+        claims_error(b"{\"exp\":2000,\"iss\":\"\xc0\xaf\"}") == Some(jwk.Malformed(jwk.Utf8)),
+        "UTF-8",
+    )
+    check_w(
+        claims_error(b"{\"exp\":1,\"\\u0065xp\":2000}") == Some(jwk.Malformed(jwk.Duplicate)),
+        "escaped duplicate",
+    )
+    // RFC 7519 section 6.1.
+    check_w(
+        jwt.verify_hmac(
+            "eyJhbGciOiJub25lIn0.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.",
+            claims.options(jwk.Hs256, 0),
+            law_key(),
+        )
+            == Error(jwk.UnsupportedAlg),
+        "unsecured JWT",
+    )
+    Ok(())
+}
+
+fn refuses_every_change(token: String, verify: scoped fn(String) -> bool) {
+    check_w(verify(token), "control")
+    let raw = string.as_bytes(token)
+    let n = list.len(raw)
+    for i in 0u64 .. n {
+        check_w(!verify(string.from(string.slice(token, 0, i))), "cut at \(i)")
+        let swapped = if raw[i] == b'A' {
+            "B"
+        } else {
+            "A"
+        }
+        for other in [swapped, ".", "=", ""] {
+            if other == "." && raw[i] == b'.' {
+                continue
+            }
+            let mut altered = string.from(string.slice(token, 0, i))
+            string.push(mut altered, other)
+            string.push(mut altered, string.slice(token, i + 1, n))
+            check_w(!verify(altered), "byte \(i) as \(other)")
+        }
+    }
+}
+
+@test
+fn every_cut_and_altered_character_is_refused() -> Result[(), ()] {
+    let mac = law_key()
+    let hs =
+        "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    refuses_every_change(
+        hs,
+        fn(token: String) -> bool {
+            result.is_ok(jws.verify_hmac(token, every_alg(), mac))
+        },
+    )
+    let ed = result
+        .unwrap(jwk.parse_public_jwk(
+        "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}",
+    ))
+    refuses_every_change(
+        "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc.hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg",
+        fn(token: String) -> bool {
+            result.is_ok(jws.verify_public(token, every_alg(), ed))
+        },
+    )
+    let ec = result
+        .unwrap(jwk.parse_public_jwk(
+        "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}",
+    ))
+    refuses_every_change(
+        "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q",
+        fn(token: String) -> bool {
+            result.is_ok(jws.verify_public(token, every_alg(), ec))
+        },
+    )
+    Ok(())
+}

@@ -21,6 +21,8 @@ pkg_v1.Package(
             ("laws/claims_laws.hirsel", "laws"),
             ("laws/jwk_laws.hirsel", "laws"),
             ("laws/security_laws.hirsel", "laws"),
+            ("laws/conformance_laws.hirsel", "laws"),
+            ("laws/wycheproof_vectors.hirsel", "wycheproof_vectors"),
         ],
         root_limit: Some(134217728),
         grants: [],
