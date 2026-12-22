@@ -18,10 +18,27 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@de81aaf202f6e4f8bf4fd2fd3b3295b92bf8b273
     with:
       required: |-
         hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
+        hirsel.ai/jwt@1/laws/alg_none_and_algorithm_confusion_attacks
+        hirsel.ai/jwt@1/laws/curve_and_rsa_and_ed25519_key_validation
+        hirsel.ai/jwt@1/laws/custom_sign_and_verify_hooks_and_peek
+        hirsel.ai/jwt@1/laws/es384_and_ps256_vectors
+        hirsel.ai/jwt@1/laws/hs384_and_hs512_roundtrip
+        hirsel.ai/jwt@1/laws/issuer_subject_and_audience_validation
+        hirsel.ai/jwt@1/laws/json_depth_and_token_size_limits
+        hirsel.ai/jwt@1/laws/malformed_claims_rejected
+        hirsel.ai/jwt@1/laws/required_claims_and_custom_json_types
+        hirsel.ai/jwt@1/laws/reviewed_16_case_decoder_corpus
+        hirsel.ai/jwt@1/laws/rfc7515_a1_hs256_verify_and_sign
+        hirsel.ai/jwt@1/laws/rfc7515_a2_rs256_and_a3_es256
+        hirsel.ai/jwt@1/laws/rfc7517_jwks_parsing_lookup_and_filtering
+        hirsel.ai/jwt@1/laws/rfc7638_and_rfc8037_jwk_thumbprints
+        hirsel.ai/jwt@1/laws/rfc8037_eddsa_vectors
+        hirsel.ai/jwt@1/laws/strict_framing_base64url_and_header_attacks
+        hirsel.ai/jwt@1/laws/time_boundaries_exp_nbf_iat_and_leeway
       floors: '{".":18}'
       corpus: |-
         . --exact hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
