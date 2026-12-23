@@ -581,7 +581,6 @@ pkg fn verify_hmac_bytes(
     Ok(std.hmac.equal(expected, signature))
 }
 
-// --- JSON / RFC 7517 JWK & JWKS parsing ---
 pkg fn json_fault(take _e: std.json.Error) -> Error noalloc {
     Malformed(Json)
 }
@@ -972,7 +971,6 @@ pub fn parse_hmac_jwks(text: String) -> Result[HmacKeys, Error] {
     Ok(HmacKeys(keys: read_jwks(text, jwk_hmac_usable)?))
 }
 
-// --- RFC 7638 JWK Thumbprints ---
 fn b64url_string(b: Bytes) -> String {
     let mut out = string.new()
     std.base64.encode_url(mut out, b, false)

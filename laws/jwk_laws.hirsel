@@ -42,7 +42,7 @@ const RFC7638_RSA_JWK: String =
 
 @test
 fn rfc7638_and_rfc8037_jwk_thumbprints() -> Result[(), ()] {
-    // 1. RFC 7638 section 3.1 RSA thumbprint.
+    // RFC 7638 section 3.1 RSA thumbprint.
     let Ok(rsa_tp) = jwk.thumbprint_jwk(RFC7638_RSA_JWK) else {
         fail("RFC 7638 RSA thumbprint failed")
     }
@@ -58,7 +58,7 @@ fn rfc7638_and_rfc8037_jwk_thumbprints() -> Result[(), ()] {
         "{\n  \"kid\": \"other-kid\",\n  \"use\": \"sig\",\n  \"e\": \"AQAB\",\n  \"kty\": \"RSA\",\n  \"n\": \"0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw\"\n}"
     check_k(jwk.thumbprint_jwk(reordered) == Ok(rsa_tp), "reordered RSA thumbprint identical")
 
-    // 2. RFC 8037 Appendix A.3 Ed25519 thumbprint.
+    // RFC 8037 Appendix A.3 Ed25519 thumbprint.
     let ed_jwk =
         "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}"
     let Ok(ed_canon) = jwk.canonical_jwk_json(ed_jwk) else {
@@ -76,7 +76,7 @@ fn rfc7638_and_rfc8037_jwk_thumbprints() -> Result[(), ()] {
     let ed_pub = result.unwrap(jwk.parse_public_jwk(ed_jwk))
     check_k(jwk.thumbprint_public(ed_pub) == ed_tp, "thumbprint_public matches (Ed25519)")
 
-    // 3. EC P-256 thumbprint.
+    // EC P-256 thumbprint.
     let ec256_jwk =
         "{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}"
     let Ok(ec256_tp) = jwk.thumbprint_jwk(ec256_jwk) else {
@@ -88,7 +88,7 @@ fn rfc7638_and_rfc8037_jwk_thumbprints() -> Result[(), ()] {
         "thumbprint_public matches (P-256)",
     )
 
-    // 4. EC P-384 thumbprint.
+    // EC P-384 thumbprint.
     let ec384_jwk =
         "{\"kty\":\"EC\",\"crv\":\"P-384\",\"x\":\"SEMlWX99bH0mqW_JnTpTIod-O6t9cU5j3Z2cCRO629Q9d6krIVJxC5dnbYKPOoes\",\"y\":\"aWLoYjbZzu_aqsts_rW5jwP-fIxpGfzgyaottz6O5YwohGcvX1YytWqqzEEsNexL\"}"
     let Ok(ec384_tp) = jwk.thumbprint_jwk(ec384_jwk) else {
@@ -100,7 +100,7 @@ fn rfc7638_and_rfc8037_jwk_thumbprints() -> Result[(), ()] {
         "thumbprint_public matches (P-384)",
     )
 
-    // 5. oct thumbprint (RFC 7515 A.1 key).
+    // oct thumbprint (RFC 7515 A.1 key).
     let oct_jwk =
         "{\"kty\":\"oct\",\"k\":\"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow\"}"
     let Ok(oct_tp) = jwk.thumbprint_jwk(oct_jwk) else {
@@ -112,7 +112,7 @@ fn rfc7638_and_rfc8037_jwk_thumbprints() -> Result[(), ()] {
         "thumbprint_hmac matches",
     )
 
-    // 6. Thumbprint rejects missing fields, unknown kty, duplicates, bad base64url.
+    // Thumbprint rejects missing fields, unknown kty, duplicates, bad base64url.
     check_k(
         jwk.thumbprint_jwk("{\"kty\":\"RSA\",\"e\":\"AQAB\"}") == Error(jwk.BadKey),
         "missing n",
@@ -233,7 +233,7 @@ fn rfc7517_jwks_parsing_lookup_and_filtering() -> Result[(), ()] {
 
 @test
 fn curve_and_rsa_and_ed25519_key_validation() -> Result[(), ()] {
-    // 1. All 8 Ed25519 small-order points rejected.
+    // All 8 Ed25519 small-order points rejected.
     for weak in [
         "0100000000000000000000000000000000000000000000000000000000000000",
         "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
@@ -247,7 +247,7 @@ fn curve_and_rsa_and_ed25519_key_validation() -> Result[(), ()] {
         check_k(err_of(jwk.ed25519_key(unhex_k(weak))) == Some(jwk.BadKey), "weak Ed25519 rejected")
     }
 
-    // 2. P-256 SEC 1 §3.2.2.1 curve checks (including Wycheproof x=0 edge case).
+    // P-256 SEC 1 §3.2.2.1 curve checks (including Wycheproof x=0 edge case).
     let zero256 = "0000000000000000000000000000000000000000000000000000000000000000"
     let p256 = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
     let zero_root = "66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4"
@@ -272,7 +272,7 @@ fn curve_and_rsa_and_ed25519_key_validation() -> Result[(), ()] {
         "off-curve P-256",
     )
 
-    // 3. P-384 SEC 1 §3.2.2.1 curve checks (generator valid; origin, x=p, flipped-y, wrong len rejected).
+    // P-384 SEC 1 §3.2.2.1 curve checks (generator valid; origin, x=p, flipped-y, wrong len rejected).
     let gx384 =
         "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
     let gy384 =
@@ -300,7 +300,7 @@ fn curve_and_rsa_and_ed25519_key_validation() -> Result[(), ()] {
         "32-byte coord on P-384",
     )
 
-    // 4. RSA modulus & exponent checks.
+    // RSA modulus & exponent checks.
     let short_n = b64_k(
         "ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ",
     )

@@ -65,7 +65,7 @@ fn alg_none_and_algorithm_confusion_attacks() -> Result[(), ()] {
         [jwk.Hs384, jwk.Hs512, jwk.EdDsa, jwk.Es256, jwk.Es384, jwk.Rs256, jwk.Ps256],
     )
 
-    // 1. alg: "none", "None", "NONE", "" bypass attempts with empty or non-empty signature.
+    // alg: "none", "None", "NONE", "" bypass attempts with empty or non-empty signature.
     for alg_val in ["none", "None", "NONE", "nOnE", ""] {
         let mut h = string.from("{\"alg\":\"")
         string.push(mut h, alg_val)
@@ -83,7 +83,7 @@ fn alg_none_and_algorithm_confusion_attacks() -> Result[(), ()] {
         )
     }
 
-    // 2. Classic RS256 -> HS256 key confusion: attacker signs HS256 using RSA SPKI PEM.
+    // Classic RS256 -> HS256 key confusion: attacker signs HS256 using RSA SPKI PEM.
     let rsa_pub = result.unwrap(jwk.rsa_key(b64_s(S_A2_N), b64_s("AQAB")))
     let confused = forge_hs256(
         "{\"alg\":\"HS256\"}",
@@ -96,7 +96,7 @@ fn alg_none_and_algorithm_confusion_attacks() -> Result[(), ()] {
         "RS256->HS256 confusion blocked",
     )
 
-    // 3. Cross-family & pinned-alg confusion: P-256 vs ES384, RSA pinned RS256 vs PS256, HMAC pinned HS256 vs HS384.
+    // Cross-family & pinned-alg confusion: P-256 vs ES384, RSA pinned RS256 vs PS256, HMAC pinned HS256 vs HS384.
     let p256_pub = result
         .unwrap(jwk.p256_key(
         b64_s("f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU"),
@@ -130,7 +130,7 @@ fn alg_none_and_algorithm_confusion_attacks() -> Result[(), ()] {
         "cannot pin RS256 on HMAC key",
     )
 
-    // 4. Short HMAC keys rejected.
+    // Short HMAC keys rejected.
     check_s(err_s(jwk.hmac_key(b"")) == Some(jwk.KeyTooShort), "0-byte HMAC key")
     check_s(err_s(jwk.hmac_key(b"secret")) == Some(jwk.KeyTooShort), "6-byte HMAC key")
     check_s(
@@ -232,7 +232,7 @@ fn strict_framing_base64url_and_header_attacks() -> Result[(), ()] {
         "b64:false rejected",
     )
 
-    // Signature MUST be verified before claims parsing/validation!
+    // The signature is checked before the claims are read.
     let bad_sig_expired =
         "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjF9.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     check_s(

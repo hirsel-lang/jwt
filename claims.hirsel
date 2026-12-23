@@ -264,7 +264,6 @@ fn any_aud_matches(token_aud: List[String], expected: List[String]) -> bool noal
 
 /// Validates `c` against `opts` using explicit `opts.now_unix_secs`.
 pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noalloc {
-    // 1. Required claims.
     for req in opts.required_claims {
         if !claim_present(c, req) {
             return Error(jwk.MissingClaim(req))
@@ -274,7 +273,7 @@ pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noa
         return Error(jwk.MissingClaim(jwk.Exp))
     }
 
-    // 2. Time-based claims (RFC 7519 sections 4.1.4-4.1.6) with saturating clock math.
+    // Time-based claims (RFC 7519 sections 4.1.4-4.1.6) with saturating clock math.
     if opts.validate_exp {
         if let Some(exp) = c.exp {
             if opts.now_unix_secs >= opts.leeway_secs
@@ -299,7 +298,6 @@ pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noa
         }
     }
 
-    // 3. Issuer allow-list.
     if list.len(opts.expected_iss) > 0 {
         let Some(have) = view c.iss else {
             return Error(jwk.MissingClaim(jwk.Iss))
@@ -309,7 +307,6 @@ pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noa
         }
     }
 
-    // 4. Subject match.
     if let Some(want_sub) = view opts.expected_sub {
         let Some(have_sub) = view c.sub else {
             return Error(jwk.MissingClaim(jwk.Sub))
@@ -319,7 +316,7 @@ pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noa
         }
     }
 
-    // 5. Audience allow-list (RFC 7519 section 4.1.3).
+    // RFC 7519 section 4.1.3.
     if list.len(opts.expected_aud) > 0 {
         if !c.has_aud {
             return Error(jwk.MissingClaim(jwk.Aud))
