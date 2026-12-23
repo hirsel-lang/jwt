@@ -294,10 +294,7 @@ fn curve_and_rsa_and_ed25519_key_validation() -> Result[(), ()] {
     )
     let mut bad_gy384 = unhex_k(gy384)
     bad_gy384[47] = bad_gy384[47] ^ 1u8
-    check_k(
-        err_of(jwk.p384_key(unhex_k(gx384), take bad_gy384)) == Some(jwk.BadKey),
-        "off-curve P-384",
-    )
+    check_k(err_of(jwk.p384_key(unhex_k(gx384), bad_gy384)) == Some(jwk.BadKey), "off-curve P-384")
     check_k(
         err_of(jwk.p384_key(unhex_k(zero256), unhex_k(zero256))) == Some(jwk.BadKey),
         "32-byte coord on P-384",
