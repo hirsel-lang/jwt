@@ -5,66 +5,120 @@
 //! if and only if `y^2 + 3x = x^3 + b (mod p)`. `(0, 0)` never satisfies this
 //! equation because `b != 0 (mod p)`.
 
-// P-256 field elements are eight 32-bit limbs, least significant first.
-const P256_P: Inline[u64, 8] = [0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff]
+fn product_word(a: u64, b: u64, prior: u64, carry: u64) -> (u64, u64) noalloc {
+    let (hi, lo) = int.mul_wide(a, b)
+    let sum = int.wrapping_add(lo, prior)
+    let word = int.wrapping_add(sum, carry)
+    let c1 = if sum < lo {
+        1u64
+    } else {
+        0u64
+    }
+    let c2 = if word < sum {
+        1u64
+    } else {
+        0u64
+    }
+    (hi + c1 + c2, word)
+}
+
+const P256_P: Inline[
+    u64,
+    4,
+] = [0xffffffffffffffff, 0x00000000ffffffff, 0x0000000000000000, 0xffffffff00000001]
 
 const P256_B: Inline[
     u64,
-    8,
-] = [0x27d2604b, 0x3bce3c3e, 0xcc53b0f6, 0x651d06b0, 0x769886bc, 0xb3ebbd55, 0xaa3a93e7, 0x5ac635d8]
+    4,
+] = [0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7]
 
-fn p256_limbs(b: Bytes) -> Inline[u64, 8] noalloc {
-    let mut out: Inline[u64, 8] = [0; 8]
-    for i in 0u64 .. 8 {
-        let mut limb = 0u64
-        for j in 0u64 .. 4 {
-            let byte: u64 = int.widen(b[(7 - i) * 4 + j])
-            limb = (limb << 8) | byte
-        }
-        out[i] = limb
-    }
-    out
+fn p256_limbs(b: Bytes) -> Inline[u64, 4] noalloc {
+    [list.word_be(b, 24), list.word_be(b, 16), list.word_be(b, 8), list.word_be(b, 0)]
 }
 
-fn p256_below_p(a: Inline[u64, 8]) -> bool noalloc {
-    for i in 0u64 .. 8 {
-        if a[7 - i] != P256_P[7 - i] {
-            return a[7 - i] < P256_P[7 - i]
+fn p256_below_p(a: Inline[u64, 4]) -> bool noalloc {
+    for i in 0u64 .. 4 {
+        let j = 3 - i
+        if a[j] != P256_P[j] {
+            return a[j] < P256_P[j]
         }
     }
     false
 }
 
-fn p256_add(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] noalloc {
-    let mut sum: Inline[u64, 8] = [0; 8]
-    let mut carry = 0u64
-    for i in 0u64 .. 8 {
-        let limb = a[i] + b[i] + carry
-        sum[i] = limb & 0xffffffff
-        carry = limb >> 32
+fn p256_canonical(a: Inline[u64, 4], carry: bool) -> Inline[u64, 4] noalloc {
+    if !carry && p256_below_p(a) {
+        return a
     }
-    if carry == 0 && p256_below_p(sum) {
-        return sum
-    }
-    let mut borrow = 0u64
-    for i in 0u64 .. 8 {
-        let limb = (1u64 << 32) + sum[i] - P256_P[i] - borrow
-        sum[i] = limb & 0xffffffff
-        borrow = 1 - (limb >> 32)
-    }
-    sum
-}
-
-fn p256_mul(a: Inline[u64, 8], b: Inline[u64, 8]) -> Inline[u64, 8] noalloc {
-    let mut out: Inline[u64, 8] = [0; 8]
-    for i in 0u64 .. 256 {
-        let bit = 255 - i
-        out = p256_add(out, out)
-        if ((b[bit / 32] >> (bit % 32)) & 1) == 1 {
-            out = p256_add(out, a)
-        }
+    let mut out = a
+    let mut borrow = false
+    for i in 0u64 .. 4 {
+        let (word, next) = int.sub_borrow(a[i], P256_P[i], borrow)
+        out[i] = word
+        borrow = next
     }
     out
+}
+
+fn p256_add(a: Inline[u64, 4], b: Inline[u64, 4]) -> Inline[u64, 4] noalloc {
+    let mut out: Inline[u64, 4] = [0; 4]
+    let mut carry = false
+    for i in 0u64 .. 4 {
+        let (word, next) = int.add_carry(a[i], b[i], carry)
+        out[i] = word
+        carry = next
+    }
+    p256_canonical(out, carry)
+}
+
+// For B = 2^32, B^8 = B^7 - B^6 - B^3 + 1 modulo p.
+fn p256_fold(mut t: Inline[i64, 16], i: u64, x: i64) noalloc {
+    t[i] += x
+    t[i + 3] -= x
+    t[i + 6] -= x
+    t[i + 7] += x
+}
+
+fn p256_mul(a: Inline[u64, 4], b: Inline[u64, 4]) -> Inline[u64, 4] noalloc {
+    let mut wide: Inline[u64, 8] = [0; 8]
+    for i in 0u64 .. 4 {
+        let mut carry = 0u64
+        for j in 0u64 .. 4 {
+            let (hi, lo) = product_word(a[i], b[j], wide[i + j], carry)
+            wide[i + j] = lo
+            carry = hi
+        }
+        wide[i + 4] = carry
+    }
+    let mut t: Inline[i64, 16] = [0; 16]
+    for i in 0u64 .. 8 {
+        t[2 * i] = int.truncate(wide[i] & 0xffffffff)
+        t[2 * i + 1] = int.truncate(wide[i] >> 32)
+    }
+    for j in 0u64 .. 8 {
+        let i = 7 - j
+        let x = t[i + 8]
+        p256_fold(mut t, i, x)
+    }
+    loop {
+        let mut carry = 0i64
+        for i in 0u64 .. 8 {
+            let x = t[i] + carry
+            t[i] = x & 0xffffffff
+            carry = x >> 32
+        }
+        if carry == 0 {
+            break
+        }
+        p256_fold(mut t, 0, carry)
+    }
+    let mut out: Inline[u64, 4] = [0; 4]
+    for i in 0u64 .. 4 {
+        let low: u64 = int.truncate(t[2 * i])
+        let high: u64 = int.truncate(t[2 * i + 1])
+        out[i] = low | (high << 32)
+    }
+    p256_canonical(out, false)
 }
 
 fn p256_on_curve(x: Bytes, y: Bytes) -> bool noalloc {
@@ -78,95 +132,124 @@ fn p256_on_curve(x: Bytes, y: Bytes) -> bool noalloc {
     left == right
 }
 
-// P-384 field elements are twelve 32-bit limbs, least significant first.
 const P384_P: Inline[
     u64,
-    12,
+    6,
 ] = [
-    0xffffffff,
-    0x00000000,
-    0x00000000,
-    0xffffffff,
-    0xfffffffe,
-    0xffffffff,
-    0xffffffff,
-    0xffffffff,
-    0xffffffff,
-    0xffffffff,
-    0xffffffff,
-    0xffffffff,
+    0x00000000ffffffff,
+    0xffffffff00000000,
+    0xfffffffffffffffe,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
 ]
 
 const P384_B: Inline[
     u64,
-    12,
+    6,
 ] = [
-    0xd3ec2aef,
-    0x2a85c8ed,
-    0x8a2ed19d,
-    0xc656398d,
-    0x5013875a,
-    0x0314088f,
-    0xfe814112,
-    0x181d9c6e,
-    0xe3f82d19,
-    0x988e056b,
-    0xe23ee7e4,
-    0xb3312fa7,
+    0x2a85c8edd3ec2aef,
+    0xc656398d8a2ed19d,
+    0x0314088f5013875a,
+    0x181d9c6efe814112,
+    0x988e056be3f82d19,
+    0xb3312fa7e23ee7e4,
 ]
 
-fn p384_limbs(b: Bytes) -> Inline[u64, 12] noalloc {
-    let mut out: Inline[u64, 12] = [0; 12]
-    for i in 0u64 .. 12 {
-        let mut limb = 0u64
-        for j in 0u64 .. 4 {
-            let byte: u64 = int.widen(b[(11 - i) * 4 + j])
-            limb = (limb << 8) | byte
-        }
-        out[i] = limb
-    }
-    out
+fn p384_limbs(b: Bytes) -> Inline[u64, 6] noalloc {
+    [
+        list.word_be(b, 40),
+        list.word_be(b, 32),
+        list.word_be(b, 24),
+        list.word_be(b, 16),
+        list.word_be(b, 8),
+        list.word_be(b, 0),
+    ]
 }
 
-fn p384_below_p(a: Inline[u64, 12]) -> bool noalloc {
-    for i in 0u64 .. 12 {
-        if a[11 - i] != P384_P[11 - i] {
-            return a[11 - i] < P384_P[11 - i]
+fn p384_below_p(a: Inline[u64, 6]) -> bool noalloc {
+    for i in 0u64 .. 6 {
+        let j = 5 - i
+        if a[j] != P384_P[j] {
+            return a[j] < P384_P[j]
         }
     }
     false
 }
 
-fn p384_add(a: Inline[u64, 12], b: Inline[u64, 12]) -> Inline[u64, 12] noalloc {
-    let mut sum: Inline[u64, 12] = [0; 12]
-    let mut carry = 0u64
-    for i in 0u64 .. 12 {
-        let limb = a[i] + b[i] + carry
-        sum[i] = limb & 0xffffffff
-        carry = limb >> 32
+fn p384_canonical(a: Inline[u64, 6], carry: bool) -> Inline[u64, 6] noalloc {
+    if !carry && p384_below_p(a) {
+        return a
     }
-    if carry == 0 && p384_below_p(sum) {
-        return sum
-    }
-    let mut borrow = 0u64
-    for i in 0u64 .. 12 {
-        let limb = (1u64 << 32) + sum[i] - P384_P[i] - borrow
-        sum[i] = limb & 0xffffffff
-        borrow = 1 - (limb >> 32)
-    }
-    sum
-}
-
-fn p384_mul(a: Inline[u64, 12], b: Inline[u64, 12]) -> Inline[u64, 12] noalloc {
-    let mut out: Inline[u64, 12] = [0; 12]
-    for i in 0u64 .. 384 {
-        let bit = 383 - i
-        out = p384_add(out, out)
-        if ((b[bit / 32] >> (bit % 32)) & 1) == 1 {
-            out = p384_add(out, a)
-        }
+    let mut out = a
+    let mut borrow = false
+    for i in 0u64 .. 6 {
+        let (word, next) = int.sub_borrow(a[i], P384_P[i], borrow)
+        out[i] = word
+        borrow = next
     }
     out
+}
+
+fn p384_add(a: Inline[u64, 6], b: Inline[u64, 6]) -> Inline[u64, 6] noalloc {
+    let mut out: Inline[u64, 6] = [0; 6]
+    let mut carry = false
+    for i in 0u64 .. 6 {
+        let (word, next) = int.add_carry(a[i], b[i], carry)
+        out[i] = word
+        carry = next
+    }
+    p384_canonical(out, carry)
+}
+
+// For B = 2^32, B^12 = B^4 + B^3 - B + 1 modulo p.
+fn p384_fold(mut t: Inline[i64, 24], i: u64, x: i64) noalloc {
+    t[i] += x
+    t[i + 1] -= x
+    t[i + 3] += x
+    t[i + 4] += x
+}
+
+fn p384_mul(a: Inline[u64, 6], b: Inline[u64, 6]) -> Inline[u64, 6] noalloc {
+    let mut wide: Inline[u64, 12] = [0; 12]
+    for i in 0u64 .. 6 {
+        let mut carry = 0u64
+        for j in 0u64 .. 6 {
+            let (hi, lo) = product_word(a[i], b[j], wide[i + j], carry)
+            wide[i + j] = lo
+            carry = hi
+        }
+        wide[i + 6] = carry
+    }
+    let mut t: Inline[i64, 24] = [0; 24]
+    for i in 0u64 .. 12 {
+        t[2 * i] = int.truncate(wide[i] & 0xffffffff)
+        t[2 * i + 1] = int.truncate(wide[i] >> 32)
+    }
+    for j in 0u64 .. 12 {
+        let i = 11 - j
+        let x = t[i + 12]
+        p384_fold(mut t, i, x)
+    }
+    loop {
+        let mut carry = 0i64
+        for i in 0u64 .. 12 {
+            let x = t[i] + carry
+            t[i] = x & 0xffffffff
+            carry = x >> 32
+        }
+        if carry == 0 {
+            break
+        }
+        p384_fold(mut t, 0, carry)
+    }
+    let mut out: Inline[u64, 6] = [0; 6]
+    for i in 0u64 .. 6 {
+        let low: u64 = int.truncate(t[2 * i])
+        let high: u64 = int.truncate(t[2 * i + 1])
+        out[i] = low | (high << 32)
+    }
+    p384_canonical(out, false)
 }
 
 fn p384_on_curve(x: Bytes, y: Bytes) -> bool noalloc {

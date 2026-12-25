@@ -359,3 +359,27 @@ fn rfc7520_compact_signatures() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn duplicate_protected_names_after_json_decoding() -> Result[(), ()] {
+    for header in [
+        "{\"alg\":\"HS256\",\"alg\":\"HS256\"}",
+        "{\"alg\":\"HS256\",\"kid\":\"a\",\"kid\":\"b\"}",
+        "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"typ\":\"JWT\"}",
+        "{\"alg\":\"HS256\",\"cty\":\"x\",\"cty\":\"y\"}",
+        "{\"alg\":\"HS256\",\"crit\":[],\"crit\":[]}",
+        "{\"alg\":\"HS256\",\"b64\":false,\"b64\":true}",
+        "{\"x\":1,\"x\":2}",
+        "{\"alg\":\"HS256\",\"x\":1,\"y\":{},\"kid\":\"k\",\"x\":null}",
+        "{\"kid\":\"a\",\"x\":true,\"alg\":\"HS256\",\"k\\u0069d\":\"b\"}",
+        "{\"alg\":\"HS256\",\"\\u0061lg\":\"none\"}",
+        "{\"alg\":\"HS256\",\"ex\\u0074\":[],\"ext\":0}",
+    ] {
+        assert(jws.parse_header(header) == Error(jwk.Malformed(jwk.Duplicate)))
+    }
+    assert(result
+        .is_ok(jws.parse_header(
+        "{\"x\":1,\"alg\":\"HS256\",\"X\":{},\"kid\":\"a\",\"typ\":\"JWT\",\"cty\":\"x\",\"b64\":true}",
+    )))
+    Ok(())
+}

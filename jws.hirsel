@@ -21,15 +21,17 @@ pub type Jws: key + send {
     payload: Bytes,
 }
 
+const CRIT_BIT: u8 = 16
+
 type HeaderSeen {
     alg: Option[String],
     kid: Option[String],
     typ: Option[String],
     cty: Option[String],
-    crit: bool,
     unencoded: bool,
     dup: bool,
-    names: std.set.Set[String],
+    seen_bits: u8,
+    extra_names: Option[std.set.Set[String]],
 }
 
 fn read_header_seen(s: String, mut c: std.json.Cursor) -> Result[HeaderSeen, std.json.Error] {
@@ -38,10 +40,10 @@ fn read_header_seen(s: String, mut c: std.json.Cursor) -> Result[HeaderSeen, std
         kid: None,
         typ: None,
         cty: None,
-        crit: false,
         unencoded: false,
         dup: false,
-        names: std.set.new(),
+        seen_bits: 0,
+        extra_names: None,
     )
     std.json.record_of(
         s,
@@ -53,26 +55,41 @@ fn read_header_seen(s: String, mut c: std.json.Cursor) -> Result[HeaderSeen, std
             mut v: std.json.Cursor,
             mut h: HeaderSeen,
         ) -> Result[(), std.json.Error] {
-            if !std.set.insert(mut h.names, clone(key)) {
-                h.dup = true
-            }
-            if key == "alg" {
+            let bit = if key == "alg" {
                 h.alg = Some(jwk.read_text(input, mut v)?)
+                1u8
             } else if key == "kid" {
                 h.kid = Some(jwk.read_text(input, mut v)?)
+                2u8
             } else if key == "typ" {
                 h.typ = Some(jwk.read_text(input, mut v)?)
+                4u8
             } else if key == "cty" {
                 h.cty = Some(jwk.read_text(input, mut v)?)
+                8u8
             } else if key == "crit" {
-                h.crit = true
                 std.json.skip_value(input, mut v)?
+                CRIT_BIT
             } else if key == "b64" {
-                let b64 = std.json.read_bool(input, mut v)?
-                h.unencoded = !b64
+                h.unencoded = !std.json.read_bool(input, mut v)?
+                32u8
             } else {
+                if let Some(mut names) = h.extra_names {
+                    if !std.set.insert(mut names, clone(key)) {
+                        h.dup = true
+                    }
+                } else {
+                    let mut names: std.set.Set[String] = std.set.new()
+                    let _ = std.set.insert(mut names, clone(key))
+                    h.extra_names = Some(take names)
+                }
                 std.json.skip_value(input, mut v)?
+                return Ok(())
             }
+            if (h.seen_bits & bit) != 0 {
+                h.dup = true
+            }
+            h.seen_bits |= bit
             Ok(())
         },
     )
@@ -90,15 +107,15 @@ pub fn parse_header(header_json: String) -> Result[Header, jwk.Error] {
         kid: kid,
         typ: typ,
         cty: cty,
-        crit: crit,
         unencoded: unencoded,
         dup: dup,
-        names: _,
+        seen_bits: seen_bits,
+        extra_names: _,
     ) = take seen
     if dup {
         return Error(jwk.Malformed(jwk.Duplicate))
     }
-    if crit || unencoded {
+    if (seen_bits & CRIT_BIT) != 0 || unencoded {
         return Error(jwk.UnsupportedCrit)
     }
     let Some(spelled) = view name else {

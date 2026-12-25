@@ -1,0 +1,158 @@
+// The oracle uses radix 2^32 and a single conditional subtraction per add.
+type Digits {
+    d: Inline[u64, 12],
+}
+
+const ZERO_DIGITS: Digits = Digits(d: [0; 12])
+
+const PRIME_256: Digits = Digits(
+    d: [0xffffffff, 0xffffffff, 0xffffffff, 0, 0, 0, 1, 0xffffffff, 0, 0, 0, 0],
+)
+
+const PRIME_384: Digits = Digits(
+    d: [
+        0xffffffff,
+        0,
+        0,
+        0xffffffff,
+        0xfffffffe,
+        0xffffffff,
+        0xffffffff,
+        0xffffffff,
+        0xffffffff,
+        0xffffffff,
+        0xffffffff,
+        0xffffffff,
+    ],
+)
+
+fn oracle_add(a: Digits, b: Digits, p: Digits, n: u64) -> Digits {
+    let mut sum = ZERO_DIGITS
+    let mut diff = ZERO_DIGITS
+    let mut carry = 0u64
+    let mut borrow = 0u64
+    for i in 0u64 .. n {
+        let x = a.d[i] + b.d[i] + carry
+        sum.d[i] = x & 0xffffffff
+        carry = x >> 32
+        let y = (1u64 << 32) + sum.d[i] - p.d[i] - borrow
+        diff.d[i] = y & 0xffffffff
+        borrow = 1 - (y >> 32)
+    }
+    if carry < borrow {
+        sum
+    } else {
+        diff
+    }
+}
+
+fn oracle_mul(a: Digits, b: Digits, p: Digits, n: u64) -> Digits {
+    let mut out = ZERO_DIGITS
+    for i in 0u64 .. n * 32 {
+        let bit = n * 32 - 1 - i
+        out = oracle_add(out, out, p, n)
+        if ((b.d[bit / 32] >> (bit % 32)) & 1) != 0 {
+            out = oracle_add(out, a, p, n)
+        }
+    }
+    out
+}
+
+fn pair(a: Digits, i: u64) -> u64 {
+    a.d[i] | (a.d[i + 1] << 32)
+}
+
+fn words256(a: Digits) -> Inline[u64, 4] {
+    [pair(a, 0), pair(a, 2), pair(a, 4), pair(a, 6)]
+}
+
+fn words384(a: Digits) -> Inline[u64, 6] {
+    [pair(a, 0), pair(a, 2), pair(a, 4), pair(a, 6), pair(a, 8), pair(a, 10)]
+}
+
+fn check_product(a: Digits, b: Digits, p: Digits, n: u64) {
+    let expected = oracle_mul(a, b, p, n)
+    if n == 8 {
+        let product = p256_mul(words256(a), words256(b))
+        assert(p256_below_p(product) && product == words256(expected))
+    } else {
+        let product = p384_mul(words384(a), words384(b))
+        assert(p384_below_p(product) && product == words384(expected))
+    }
+}
+
+fn products(p: Digits, n: u64) {
+    let mut one = ZERO_DIGITS
+    one.d[0] = 1
+    let mut two = ZERO_DIGITS
+    two.d[0] = 2
+    let mut last = p
+    last.d[0] -= 1
+    let mut penultimate = p
+    penultimate.d[0] -= 2
+    let edges = [ZERO_DIGITS, one, two, last, penultimate]
+    for a in edges {
+        for b in edges {
+            check_product(a, b, p, n)
+        }
+    }
+    let mut mask = ZERO_DIGITS
+    for k in 0u64 .. n * 32 {
+        let mut power = ZERO_DIGITS
+        power.d[k / 32] = 1u64 << (k % 32)
+        check_product(power, last, p, n)
+        check_product(mask, power, p, n)
+        check_product(mask, mask, p, n)
+        mask.d[k / 32] |= power.d[k / 32]
+    }
+    let mut rng = std.rand.new(0x7518, n + 1)
+    for _ in 0u64 .. 256 {
+        let mut a = ZERO_DIGITS
+        let mut b = ZERO_DIGITS
+        for i in 0u64 .. n {
+            a.d[i] = std.rand.next(mut rng) & 0xffffffff
+            b.d[i] = std.rand.next(mut rng) & 0xffffffff
+        }
+        check_product(oracle_add(a, ZERO_DIGITS, p, n), oracle_add(b, ZERO_DIGITS, p, n), p, n)
+    }
+}
+
+@test
+fn p256_products_and_points() -> Result[(), ()] {
+    assert(words256(PRIME_256) == P256_P)
+    products(PRIME_256, 8)
+    let x = result
+        .unwrap(std.hex.decode_string(
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    ))
+    let mut y = result
+        .unwrap(std.hex.decode_string(
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+    ))
+    assert(p256_on_curve(x, y))
+    y[0] ^= 1u8
+    assert(!p256_on_curve(x, y))
+    let max = list.filled(32, 0xffu8)
+    assert(!p256_on_curve(max, y) && !p256_on_curve(x, max))
+    Ok(())
+}
+
+@test
+fn p384_products_and_points() -> Result[(), ()] {
+    assert(words384(PRIME_384) == P384_P)
+    products(PRIME_384, 12)
+    let x = result
+        .unwrap(std.hex.decode_string(
+        "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+    ))
+    let mut y = result
+        .unwrap(std.hex.decode_string(
+        "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+    ))
+    assert(p384_on_curve(x, y))
+    y[0] ^= 1u8
+    assert(!p384_on_curve(x, y))
+    let max = list.filled(48, 0xffu8)
+    assert(!p384_on_curve(max, y) && !p384_on_curve(x, max))
+    Ok(())
+}

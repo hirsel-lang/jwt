@@ -17,6 +17,7 @@ pkg_v1.Package(
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
         sources: [
+            ("laws/ec_laws.hirsel", "jwk"),
             ("laws/jws_laws.hirsel", "laws"),
             ("laws/claims_laws.hirsel", "laws"),
             ("laws/jwk_laws.hirsel", "laws"),
