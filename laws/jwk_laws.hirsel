@@ -320,3 +320,91 @@ fn curve_and_rsa_and_ed25519_key_validation() -> Result[(), ()] {
     check_k(err_of(jwk.rsa_key(take short_n, b64_k("BA"))) == Some(jwk.BadKey), "e=4 rejected")
     Ok(())
 }
+
+@test
+fn jwk_duplicate_names_precede_private_key_rejection() -> Result[(), ()] {
+    let mut fields = string.from("\"key_ops\":[],\"extra\":{},\"Extra\":null")
+    let names = [
+        "kty",
+        "crv",
+        "alg",
+        "use",
+        "kid",
+        "x",
+        "y",
+        "n",
+        "e",
+        "k",
+        "d",
+        "p",
+        "q",
+        "dp",
+        "dq",
+        "qi",
+        "oth",
+    ]
+    for name in names {
+        string.push(mut fields, ",\"\(name)\":\"v\"")
+    }
+    assert(err_of(jwk.parse_public_jwk("{\(fields)}")) == Some(jwk.PrivateKey))
+    let duplicate = Some(jwk.Malformed(jwk.Duplicate))
+    for name in names {
+        assert(err_of(jwk.parse_public_jwk("{\(fields),\"\(name)\":\"v\"}")) == duplicate)
+    }
+    for member in ["\"key_ops\":[]", "\"k\\u0069d\":\"x\"", "\"e\\u0078tra\":false"] {
+        assert(err_of(jwk.parse_hmac_jwk("{\(fields),\(member)}")) == duplicate)
+    }
+    for name in ["d", "p", "q", "dp", "dq", "qi", "oth"] {
+        assert(err_of(jwk.parse_public_jwk("{\"\(name)\":null}")) == Some(jwk.PrivateKey))
+    }
+    Ok(())
+}
+
+fn key_set_json(material: String, n: u64) -> String {
+    let mut doc = string.from("{\"keys\":[{\(material)}")
+    for i in 1u64 .. n {
+        let id = if i <= 3 {
+            "dup"
+        } else {
+            "key-\(i)"
+        }
+        string.push(mut doc, ",{\(material),\"kid\":\"\(id)\"")
+        if i >= 3 {
+            string.push(mut doc, ",\"use\":\"sig\"")
+        }
+        string.push(mut doc, "}")
+    }
+    string.push(mut doc, "]}")
+    doc
+}
+
+@test
+fn key_selection_across_set_sizes_and_filtered_positions() -> Result[(), ()] {
+    let ed =
+        "\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\""
+    let mac = "\"kty\":\"oct\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\""
+    for n in [7u64, 8u64, 16u64] {
+        let p = result.unwrap(jwk.parse_public_jwks(key_set_json(ed, n)))
+        let h = result.unwrap(jwk.parse_hmac_jwks(key_set_json(mac, n)))
+        assert(err_of(jwk.select_public_key(p, None)) == Some(jwk.AmbiguousKey))
+        assert(err_of(jwk.select_hmac_key(h, None)) == Some(jwk.AmbiguousKey))
+        assert(err_of(jwk.find_public_by_kid(p, "dup")) == Some(jwk.AmbiguousKey))
+        assert(err_of(jwk.find_hmac_by_kid(h, "dup")) == Some(jwk.AmbiguousKey))
+        assert(err_of(jwk.find_public_by_kid(p, "")) == Some(jwk.NoKey))
+        assert(err_of(jwk.find_hmac_by_kid(h, "")) == Some(jwk.NoKey))
+        let pf = jwk.filter_public(p, None, None, Some("sig"))
+        let hf = jwk.filter_hmac(h, None, None, Some("sig"))
+        for i in 3u64 .. n {
+            let id = if i == 3 {
+                "dup"
+            } else {
+                "key-\(i)"
+            }
+            let pk = result.unwrap(jwk.select_public_key(pf, Some(clone(id))))
+            let hk = result.unwrap(jwk.select_hmac_key(hf, Some(clone(id))))
+            assert(jwk.public_kid(pk) == Some(clone(id)))
+            assert(jwk.hmac_kid(hk) == Some(clone(id)))
+        }
+    }
+    Ok(())
+}

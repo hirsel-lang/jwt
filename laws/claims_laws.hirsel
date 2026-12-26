@@ -226,3 +226,25 @@ fn malformed_claims_rejected() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn registered_and_custom_claim_names_are_distinct() -> Result[(), ()] {
+    let fields =
+        "\"iss\":\"i\",\"sub\":\"s\",\"aud\":[],\"exp\":0,\"nbf\":0,\"iat\":0,\"jti\":\"j\",\"extra\":{},\"Extra\":true"
+    let parsed = must_claims("{\(fields)}")
+    assert(parsed.has_aud && parsed.exp == Some(0u64))
+    for member in [
+        "\"iss\":\"\"",
+        "\"sub\":\"\"",
+        "\"aud\":\"a\"",
+        "\"exp\":1",
+        "\"nbf\":1",
+        "\"iat\":1",
+        "\"jti\":\"\"",
+        "\"e\\u0078tra\":null",
+    ] {
+        assert(claims.parse("{\(fields),\(member)}") == Error(jwk.Malformed(jwk.Duplicate)))
+    }
+    assert(claims.parse("{\(fields),\"exp\":null}") == Error(jwk.Malformed(jwk.Json)))
+    Ok(())
+}

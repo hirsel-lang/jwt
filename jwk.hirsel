@@ -76,6 +76,7 @@ pub opaque type PublicKey: shareable + send {
 /// A JWK Set's usable public verification keys, in document order.
 pub opaque type PublicKeys: shareable + send {
     keys: List[PublicKey],
+    by_kid: Option[Map[String, Option[u64]]],
 }
 
 /// A validated symmetric HMAC key (RFC 7518 section 3.2, >= 32 bytes).
@@ -92,6 +93,7 @@ pub opaque type HmacKey: shareable + send {
 /// An ordered set of HMAC verification keys.
 pub opaque type HmacKeys: shareable + send {
     keys: List[HmacKey],
+    by_kid: Option[Map[String, Option[u64]]],
 }
 
 /// Returns the canonical JWS `"alg"` header string for `a`. Allocates nothing.
@@ -331,9 +333,35 @@ pub fn hmac_use(k: HmacKey) -> Option[String] {
     clone(k.usage)
 }
 
+const KID_INDEX_THRESHOLD: u64 = 8
+
+fn kid_index[T](
+    keys: List[T],
+    key_id: scoped fn(T) -> Option[String],
+) -> Option[Map[String, Option[u64]]] {
+    let n = list.len(keys)
+    if n < KID_INDEX_THRESHOLD {
+        return None
+    }
+    let mut index: Map[String, Option[u64]] = map.new()
+    map.reserve(mut index, n)
+    for i in 0u64 .. n {
+        if let Some(take kid) = key_id(keys[i]) {
+            let slot = if map.contains(index, kid) {
+                None
+            } else {
+                Some(i)
+            }
+            map.insert(mut index, take kid, slot)
+        }
+    }
+    Some(take index)
+}
+
 /// Builds a `PublicKeys` set from a caller-provided list of keys.
-pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys noalloc {
-    PublicKeys(keys: take keys)
+pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys {
+    let by_kid = kid_index(keys, public_kid)
+    PublicKeys(keys: take keys, by_kid: take by_kid)
 }
 
 /// Number of usable public keys in `keys`.
@@ -342,8 +370,9 @@ pub fn public_len(keys: PublicKeys) -> u64 noalloc {
 }
 
 /// Builds an `HmacKeys` set from a caller-provided list of keys.
-pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys noalloc {
-    HmacKeys(keys: take keys)
+pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys {
+    let by_kid = kid_index(keys, hmac_kid)
+    HmacKeys(keys: take keys, by_kid: take by_kid)
 }
 
 /// Number of usable HMAC keys in `keys`.
@@ -358,21 +387,29 @@ fn opt_eq(m: Option[String], want: String) -> bool noalloc {
     }
 }
 
+fn sole_key[T: shareable](keys: List[T]) -> Result[T, Error] {
+    match list.len(keys) {
+        0 => Error(NoKey),
+        1 => Ok(clone(keys[0])),
+        _ => Error(AmbiguousKey),
+    }
+}
+
 fn find_key_index[T](
     keys: List[T],
-    kid: Option[String],
+    by_kid: Option[Map[String, Option[u64]]],
+    want: String,
     matches: scoped fn(T, String) -> bool,
 ) -> Result[u64, Error] {
-    let n = list.len(keys)
-    let Some(want) = view kid else {
-        return match n {
-            0 => Error(NoKey),
-            1 => Ok(0),
-            _ => Error(AmbiguousKey),
+    if let Some(index) = view by_kid {
+        return match option.copied(map.get(index, want)) {
+            Some(Some(i)) => Ok(i),
+            Some(None) => Error(AmbiguousKey),
+            None => Error(NoKey),
         }
     }
     let mut hit: Option[u64] = None
-    for i in 0 .. n {
+    for i in 0 .. list.len(keys) {
         if matches(keys[i], want) {
             if hit != None {
                 return Error(AmbiguousKey)
@@ -391,7 +428,8 @@ fn find_key_index[T](
 pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error] {
     let i = find_key_index(
         keys.keys,
-        Some(clone(kid)),
+        keys.by_kid,
+        kid,
         fn(k: PublicKey, want: String) -> bool {
             opt_eq(k.kid, want)
         },
@@ -431,7 +469,7 @@ pub fn filter_public(
             list.push(mut out, clone(k))
         }
     }
-    PublicKeys(keys: take out)
+    public_keys(take out)
 }
 
 /// Looks up the single HMAC key matching `kid`. Returns `NoKey` if none match
@@ -439,7 +477,8 @@ pub fn filter_public(
 pub fn find_hmac_by_kid(keys: HmacKeys, kid: String) -> Result[HmacKey, Error] {
     let i = find_key_index(
         keys.keys,
-        Some(clone(kid)),
+        keys.by_kid,
+        kid,
         fn(k: HmacKey, want: String) -> bool {
             opt_eq(k.kid, want)
         },
@@ -478,29 +517,21 @@ pub fn filter_hmac(
             list.push(mut out, clone(k))
         }
     }
-    HmacKeys(keys: take out)
+    hmac_keys(take out)
 }
 
 pkg fn select_public_key(keys: PublicKeys, kid: Option[String]) -> Result[PublicKey, Error] {
-    let i = find_key_index(
-        keys.keys,
-        kid,
-        fn(k: PublicKey, want: String) -> bool {
-            opt_eq(k.kid, want)
-        },
-    )?
-    Ok(clone(keys.keys[i]))
+    match view kid {
+        Some(want) => find_public_by_kid(keys, want),
+        None => sole_key(keys.keys),
+    }
 }
 
 pkg fn select_hmac_key(keys: HmacKeys, kid: Option[String]) -> Result[HmacKey, Error] {
-    let i = find_key_index(
-        keys.keys,
-        kid,
-        fn(k: HmacKey, want: String) -> bool {
-            opt_eq(k.kid, want)
-        },
-    )?
-    Ok(clone(keys.keys[i]))
+    match view kid {
+        Some(want) => find_hmac_by_kid(keys, want),
+        None => sole_key(keys.keys),
+    }
 }
 
 fn admit_key(alg: Alg, kind: KeyFamily, pin: Option[Alg]) -> Result[(), Error] noalloc {
@@ -632,7 +663,8 @@ type JwkSeen {
     k: Option[String],
     private: bool,
     dup: bool,
-    names: std.set.Set[String],
+    seen_bits: u32,
+    extra_names: std.set.Set[String],
 }
 
 fn read_jwk_seen(s: String, mut c: std.json.Cursor) -> Result[JwkSeen, std.json.Error] {
@@ -650,7 +682,8 @@ fn read_jwk_seen(s: String, mut c: std.json.Cursor) -> Result[JwkSeen, std.json.
         k: None,
         private: false,
         dup: false,
-        names: std.set.new(),
+        seen_bits: 0,
+        extra_names: std.set.new(),
     )
     std.json.record_of(
         s,
@@ -662,43 +695,68 @@ fn read_jwk_seen(s: String, mut c: std.json.Cursor) -> Result[JwkSeen, std.json.
             mut v: std.json.Cursor,
             mut j: JwkSeen,
         ) -> Result[(), std.json.Error] {
-            if !std.set.insert(mut j.names, clone(key)) {
-                j.dup = true
-            }
-            if key == "kty" {
+            let bit = if key == "kty" {
                 j.kty = Some(read_text(input, mut v)?)
+                1u32
             } else if key == "crv" {
                 j.crv = Some(read_text(input, mut v)?)
+                2u32
             } else if key == "alg" {
                 j.alg = Some(read_text(input, mut v)?)
+                4u32
             } else if key == "use" {
                 j.usage = Some(read_text(input, mut v)?)
+                8u32
             } else if key == "key_ops" {
                 j.ops = Some(text_list(input, mut v)?)
+                16u32
             } else if key == "kid" {
                 j.kid = Some(read_text(input, mut v)?)
+                32u32
             } else if key == "x" {
                 j.x = Some(read_text(input, mut v)?)
+                64u32
             } else if key == "y" {
                 j.y = Some(read_text(input, mut v)?)
+                128u32
             } else if key == "n" {
                 j.n = Some(read_text(input, mut v)?)
+                256u32
             } else if key == "e" {
                 j.e = Some(read_text(input, mut v)?)
+                512u32
             } else if key == "k" {
                 j.k = Some(read_text(input, mut v)?)
-            } else if key == "d"
-                || key == "p"
-                || key == "q"
-                || key == "dp"
-                || key == "dq"
-                || key == "qi"
-                || key == "oth" {
-                j.private = true
-                std.json.skip_value(input, mut v)?
+                1024u32
             } else {
                 std.json.skip_value(input, mut v)?
+                let private_bit = if key == "d" {
+                    1u32 << 11
+                } else if key == "p" {
+                    1u32 << 12
+                } else if key == "q" {
+                    1u32 << 13
+                } else if key == "dp" {
+                    1u32 << 14
+                } else if key == "dq" {
+                    1u32 << 15
+                } else if key == "qi" {
+                    1u32 << 16
+                } else if key == "oth" {
+                    1u32 << 17
+                } else {
+                    if !std.set.insert(mut j.extra_names, clone(key)) {
+                        j.dup = true
+                    }
+                    return Ok(())
+                }
+                j.private = true
+                private_bit
             }
+            if (j.seen_bits & bit) != 0 {
+                j.dup = true
+            }
+            j.seen_bits |= bit
             Ok(())
         },
     )
@@ -806,7 +864,8 @@ fn jwk_public_key(take j: JwkSeen, pin: Option[Alg]) -> Result[Option[PublicKey]
         k: _,
         private: _,
         dup: _,
-        names: _,
+        seen_bits: _,
+        extra_names: _,
     ) = take j
     let material = if opt_eq(kty, "RSA") {
         rsa_material(decode_b64_member(n)?, decode_b64_member(e)?)?
@@ -854,7 +913,8 @@ fn jwk_hmac_usable(take j: JwkSeen) -> Result[Option[HmacKey], Error] {
         k: k,
         private: _,
         dup: _,
-        names: _,
+        seen_bits: _,
+        extra_names: _,
     ) = take j
     let raw = decode_b64_member(k)?
     let min_len = match pin {
@@ -962,13 +1022,13 @@ fn read_jwks[T](
 /// verification are skipped per RFC 7517 section 5; any malformed, private, or
 /// `"oct"` key rejects the whole set.
 pub fn parse_public_jwks(text: String) -> Result[PublicKeys, Error] {
-    Ok(PublicKeys(keys: read_jwks(text, jwk_public_usable)?))
+    Ok(public_keys(read_jwks(text, jwk_public_usable)?))
 }
 
 /// Parses an HMAC JWK Set (`{"keys": [...]}`), retaining usable `"oct"` keys
 /// and skipping public keys. Any malformed or private key rejects the set.
 pub fn parse_hmac_jwks(text: String) -> Result[HmacKeys, Error] {
-    Ok(HmacKeys(keys: read_jwks(text, jwk_hmac_usable)?))
+    Ok(hmac_keys(read_jwks(text, jwk_hmac_usable)?))
 }
 
 fn b64url_string(b: Bytes) -> String {
