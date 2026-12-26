@@ -23,32 +23,8 @@ jobs:
       seed: bootstrap-58019dfa
       seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       required: |-
-        hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
-        hirsel.ai/jwt@1/laws/alg_none_and_algorithm_confusion_attacks
-        hirsel.ai/jwt@1/laws/curve_and_rsa_and_ed25519_key_validation
-        hirsel.ai/jwt@1/laws/custom_sign_and_verify_hooks_and_peek
-        hirsel.ai/jwt@1/laws/es384_and_ps256_vectors
-        hirsel.ai/jwt@1/laws/hs384_and_hs512_roundtrip
+        hirsel.ai/jwt@1/laws/every_entry_point_checks_signature_then_policy
         hirsel.ai/jwt@1/laws/issuer_subject_and_audience_validation
-        hirsel.ai/jwt@1/laws/json_depth_and_token_size_limits
-        hirsel.ai/jwt@1/laws/malformed_claims_rejected
         hirsel.ai/jwt@1/laws/required_claims_and_custom_json_types
-        hirsel.ai/jwt@1/laws/reviewed_16_case_decoder_corpus
-        hirsel.ai/jwt@1/laws/rfc7515_a1_hs256_verify_and_sign
-        hirsel.ai/jwt@1/laws/rfc7515_a2_rs256_and_a3_es256
-        hirsel.ai/jwt@1/laws/rfc7517_jwks_parsing_lookup_and_filtering
-        hirsel.ai/jwt@1/laws/rfc7638_and_rfc8037_jwk_thumbprints
-        hirsel.ai/jwt@1/laws/rfc8037_eddsa_vectors
-        hirsel.ai/jwt@1/laws/strict_framing_base64url_and_header_attacks
         hirsel.ai/jwt@1/laws/time_boundaries_exp_nbf_iat_and_leeway
-        hirsel.ai/jwt@1/laws/correctly_tagged_claims_are_refused_for_their_content
-        hirsel.ai/jwt@1/laws/correctly_tagged_headers_are_refused_for_their_content
-        hirsel.ai/jwt@1/laws/every_cut_and_altered_character_is_refused
-        hirsel.ai/jwt@1/laws/wycheproof_json_web_key_sets
-        hirsel.ai/jwt@1/laws/wycheproof_json_web_signature
-      floors: '{".":23}'
-      corpus: |-
-        . --exact hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
-      corpus-required: |-
-        hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
-      corpus-floors: '{". --exact hirsel.ai/jwt@1/laws/rfc7520_compact_signatures":1}'
+      floors: '{".":4}'

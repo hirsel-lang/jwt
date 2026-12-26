@@ -1,22 +1,19 @@
-//! RFC 7519 registered JWT claims and deterministic, zero-authority validation.
+//! A claim policy over the claims that `std.jwt` reads from a verified token.
 //!
-//! Callers supply explicit `now_unix_secs` — this module never reads an ambient
-//! clock. `leeway_secs` is applied with saturating arithmetic so extreme claim
-//! timestamps can never overflow.
+//! `now_unix_secs` is the caller's: this module never reads a clock. `leeway_secs`
+//! saturates, so no claim timestamp can overflow the arithmetic.
 
-/// Registered claims extracted from a verified JWT JSON payload, together with
-/// the complete payload JSON text for custom claim parsing.
-pub type Claims: key + send {
-    iss: Option[String],
-    sub: Option[String],
-    aud: List[String],
-    has_aud: bool,
-    exp: Option[u64],
-    nbf: Option[u64],
-    iat: Option[u64],
-    jti: Option[String],
-    json: String,
-}
+/// A registered claim (RFC 7519 section 4.1).
+pub type Claim: key + send = Iss | Sub | Aud | Exp | Nbf | Iat | Jti
+
+/// Why a token was refused. `Token` is `std.jwt`'s refusal of the token itself;
+/// every other variant is this policy's.
+pub type Error: send =
+    Token(std.jwt.Error)
+    | Missing(Claim)
+    | Mismatch(Claim)
+    | Expired
+    | NotYetValid
 
 /// Explicit JWT verification and claims validation policy.
 ///
@@ -26,13 +23,13 @@ pub type Claims: key + send {
 /// - `leeway_secs: 0`
 /// - `reject_unexpected_aud: true` (RFC 7519 section 4.1.3)
 pub type ValidationOptions: send {
-    allowed_algs: jwk.Allow,
+    allowed_algs: std.jwt.Allow,
     now_unix_secs: u64,
     leeway_secs: u64,
     expected_iss: List[String],
     expected_aud: List[String],
     expected_sub: Option[String],
-    required_claims: List[jwk.Claim],
+    required_claims: List[Claim],
     require_exp: bool,
     validate_exp: bool,
     validate_nbf: bool,
@@ -42,13 +39,13 @@ pub type ValidationOptions: send {
 
 /// Constructs secure default `ValidationOptions` allowing only `alg` at
 /// explicit timestamp `now_unix_secs`.
-pub fn options(alg: jwk.Alg, now_unix_secs: u64) -> ValidationOptions {
-    options_allow(jwk.allow(alg), now_unix_secs)
+pub fn options(alg: std.jwt.Alg, now_unix_secs: u64) -> ValidationOptions {
+    options_allow(std.jwt.allow(alg), now_unix_secs)
 }
 
 /// Constructs secure default `ValidationOptions` with an explicit algorithm
 /// allow-list at `now_unix_secs`.
-pub fn options_allow(take accept: jwk.Allow, now_unix_secs: u64) -> ValidationOptions {
+pub fn options_allow(take accept: std.jwt.Allow, now_unix_secs: u64) -> ValidationOptions {
     ValidationOptions(
         allowed_algs: take accept,
         now_unix_secs: now_unix_secs,
@@ -116,282 +113,11 @@ pub fn with_sub(take opts: ValidationOptions, take sub: String) -> ValidationOpt
 /// Sets the list of registered claims that must be present on the token.
 pub fn with_required(
     take opts: ValidationOptions,
-    take req: List[jwk.Claim],
+    take req: List[Claim],
 ) -> ValidationOptions noalloc {
     let mut out = take opts
     out.required_claims = take req
     out
-}
-
-type ClaimsSeen {
-    iss: Option[String],
-    sub: Option[String],
-    aud: Option[List[String]],
-    exp: Option[u64],
-    nbf: Option[u64],
-    iat: Option[u64],
-    jti: Option[String],
-    dup: bool,
-    seen_bits: u8,
-    extra_first: Option[String],
-    extra_names: Option[std.set.Set[String]],
-}
-
-fn read_aud(s: String, mut c: std.json.Cursor) -> Result[List[String], std.json.Error] {
-    if std.json.peek(s, c)? == std.json.JsonString {
-        return Ok([jwk.read_text(s, mut c)?])
-    }
-    jwk.text_list(s, mut c)
-}
-
-fn skip_json_string(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] noalloc {
-    if std.json.peek(s, c)? != std.json.JsonString {
-        return Error(std.json.WrongKind(std.json.cursor_offset(c)))
-    }
-    std.json.skip_value(s, mut c)
-}
-
-fn skip_aud(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
-    if std.json.peek(s, c)? == std.json.JsonString {
-        return std.json.skip_value(s, mut c)
-    }
-    std.json.visit_array(
-        s,
-        mut c,
-        fn(
-            _i: u64,
-            input: String,
-            mut elem: std.json.Cursor,
-        ) -> Result[std.json.VisitControl, std.json.Error] {
-            skip_json_string(input, mut elem)?
-            Ok(std.json.Continue)
-        },
-    )
-}
-
-fn read_claims_seen(s: String, mut c: std.json.Cursor) -> Result[ClaimsSeen, std.json.Error] {
-    let seed = ClaimsSeen(
-        iss: None,
-        sub: None,
-        aud: None,
-        exp: None,
-        nbf: None,
-        iat: None,
-        jti: None,
-        dup: false,
-        seen_bits: 0,
-        extra_first: None,
-        extra_names: None,
-    )
-    std.json.record_of(
-        s,
-        mut c,
-        take seed,
-        fn(
-            key: String,
-            input: String,
-            mut v: std.json.Cursor,
-            mut m: ClaimsSeen,
-        ) -> Result[(), std.json.Error] {
-            let kb = string.as_bytes(key)
-            let bit: u8 = if list.len(kb) == 3 {
-                match kb[0] {
-                    b'i' => if key == "iss" {
-                        m.iss = Some(jwk.read_text(input, mut v)?)
-                        1u8
-                    } else if key == "iat" {
-                        m.iat = Some(std.json.read_u64(input, mut v)?)
-                        32u8
-                    } else {
-                        0u8
-                    },
-                    b's' => if key == "sub" {
-                        m.sub = Some(jwk.read_text(input, mut v)?)
-                        2u8
-                    } else {
-                        0u8
-                    },
-                    b'a' => if key == "aud" {
-                        m.aud = Some(read_aud(input, mut v)?)
-                        4u8
-                    } else {
-                        0u8
-                    },
-                    b'e' => if key == "exp" {
-                        m.exp = Some(std.json.read_u64(input, mut v)?)
-                        8u8
-                    } else {
-                        0u8
-                    },
-                    b'n' => if key == "nbf" {
-                        m.nbf = Some(std.json.read_u64(input, mut v)?)
-                        16u8
-                    } else {
-                        0u8
-                    },
-                    b'j' => if key == "jti" {
-                        m.jti = Some(jwk.read_text(input, mut v)?)
-                        64u8
-                    } else {
-                        0u8
-                    },
-                    _ => 0u8,
-                }
-            } else {
-                0u8
-            }
-            if bit == 0 {
-                std.json.skip_value(input, mut v)?
-                jwk.record_extra_name(mut m.extra_first, mut m.extra_names, mut m.dup, key)
-                return Ok(())
-            }
-            if (m.seen_bits & bit) != 0 {
-                m.dup = true
-            }
-            m.seen_bits |= bit
-            Ok(())
-        },
-    )
-}
-
-type ClaimsValid {
-    dup: bool,
-    seen_bits: u8,
-    extra_first: Option[String],
-    extra_names: Option[std.set.Set[String]],
-}
-
-fn read_claims_valid(s: String, mut c: std.json.Cursor) -> Result[ClaimsValid, std.json.Error] {
-    let seed = ClaimsValid(dup: false, seen_bits: 0, extra_first: None, extra_names: None)
-    std.json.record_of(
-        s,
-        mut c,
-        take seed,
-        fn(
-            key: String,
-            input: String,
-            mut v: std.json.Cursor,
-            mut m: ClaimsValid,
-        ) -> Result[(), std.json.Error] {
-            let kb = string.as_bytes(key)
-            let bit: u8 = if list.len(kb) == 3 {
-                match kb[0] {
-                    b'i' => if key == "iss" {
-                        skip_json_string(input, mut v)?
-                        1u8
-                    } else if key == "iat" {
-                        let _ = std.json.read_u64(input, mut v)?
-                        32u8
-                    } else {
-                        0u8
-                    },
-                    b's' => if key == "sub" {
-                        skip_json_string(input, mut v)?
-                        2u8
-                    } else {
-                        0u8
-                    },
-                    b'a' => if key == "aud" {
-                        skip_aud(input, mut v)?
-                        4u8
-                    } else {
-                        0u8
-                    },
-                    b'e' => if key == "exp" {
-                        let _ = std.json.read_u64(input, mut v)?
-                        8u8
-                    } else {
-                        0u8
-                    },
-                    b'n' => if key == "nbf" {
-                        let _ = std.json.read_u64(input, mut v)?
-                        16u8
-                    } else {
-                        0u8
-                    },
-                    b'j' => if key == "jti" {
-                        skip_json_string(input, mut v)?
-                        64u8
-                    } else {
-                        0u8
-                    },
-                    _ => 0u8,
-                }
-            } else {
-                0u8
-            }
-            if bit == 0 {
-                std.json.skip_value(input, mut v)?
-                jwk.record_extra_name(mut m.extra_first, mut m.extra_names, mut m.dup, key)
-                return Ok(())
-            }
-            if (m.seen_bits & bit) != 0 {
-                m.dup = true
-            }
-            m.seen_bits |= bit
-            Ok(())
-        },
-    )
-}
-
-pkg fn validate_json(claims_json: String) -> Result[(), jwk.Error] {
-    let seen = jwk.decode_object(claims_json, read_claims_valid)?
-    if seen.dup {
-        return Error(jwk.Malformed(jwk.Duplicate))
-    }
-    Ok(())
-}
-
-fn finish_claims(take seen: ClaimsSeen, take json: String) -> Claims noalloc {
-    let ClaimsSeen(
-        iss: iss,
-        sub: sub,
-        aud: aud_opt,
-        exp: exp,
-        nbf: nbf,
-        iat: iat,
-        jti: jti,
-        dup: _,
-        seen_bits: _,
-        extra_first: _,
-        extra_names: _,
-    ) = take seen
-    let (aud, has_aud) = match take aud_opt {
-        Some(take list_aud) => (take list_aud, true),
-        None => (list.new(), false),
-    }
-    Claims(
-        iss: take iss,
-        sub: take sub,
-        aud: take aud,
-        has_aud: has_aud,
-        exp: exp,
-        nbf: nbf,
-        iat: iat,
-        jti: take jti,
-        json: take json,
-    )
-}
-
-pkg fn parse_owned(take claims_json: String) -> Result[Claims, jwk.Error] {
-    let seen = jwk.decode_object(claims_json, read_claims_seen)?
-    if seen.dup {
-        return Error(jwk.Malformed(jwk.Duplicate))
-    }
-    Ok(finish_claims(take seen, take claims_json))
-}
-
-/// Parses a JWT claims JSON object per RFC 7519 section 7.2.
-///
-/// Rejects non-objects, duplicate member names, non-string `iss`/`sub`/`jti`,
-/// malformed `aud` (must be a string or array of strings), and non-`u64`
-/// NumericDate values (`exp`/`nbf`/`iat`).
-pub fn parse(claims_json: String) -> Result[Claims, jwk.Error] {
-    let seen = jwk.decode_object(claims_json, read_claims_seen)?
-    if seen.dup {
-        return Error(jwk.Malformed(jwk.Duplicate))
-    }
-    Ok(finish_claims(take seen, clone(claims_json)))
 }
 
 fn sat_add(a: u64, b: u64) -> u64 noalloc {
@@ -402,15 +128,15 @@ fn sat_add(a: u64, b: u64) -> u64 noalloc {
     }
 }
 
-fn claim_present(c: Claims, claim: jwk.Claim) -> bool noalloc {
+fn claim_present(c: std.jwt.Claims, claim: Claim) -> bool noalloc {
     match claim {
-        jwk.Iss => c.iss != None,
-        jwk.Sub => c.sub != None,
-        jwk.Aud => c.has_aud,
-        jwk.Exp => c.exp != None,
-        jwk.Nbf => c.nbf != None,
-        jwk.Iat => c.iat != None,
-        jwk.Jti => c.jti != None,
+        Iss => c.iss != None,
+        Sub => c.sub != None,
+        Aud => !list.is_empty(c.aud),
+        Exp => c.exp != None,
+        Nbf => c.nbf != None,
+        Iat => c.iat != None,
+        Jti => c.jti != None,
     }
 }
 
@@ -423,15 +149,16 @@ fn any_aud_matches(token_aud: List[String], expected: List[String]) -> bool noal
     false
 }
 
-/// Validates `c` against `opts` using explicit `opts.now_unix_secs`.
-pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noalloc {
+/// Checks `c` against `opts`: required claims, then `exp`, `nbf`, `iat`, `iss`, `sub`
+/// and `aud`. Pass only claims from a verified token.
+pub fn validate(c: std.jwt.Claims, opts: ValidationOptions) -> Result[(), Error] noalloc {
     for req in opts.required_claims {
         if !claim_present(c, req) {
-            return Error(jwk.MissingClaim(req))
+            return Error(Missing(req))
         }
     }
     if opts.require_exp && c.exp == None {
-        return Error(jwk.MissingClaim(jwk.Exp))
+        return Error(Missing(Exp))
     }
 
     // Time-based claims (RFC 7519 sections 4.1.4-4.1.6) with saturating clock math.
@@ -439,7 +166,7 @@ pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noa
         if let Some(exp) = c.exp {
             if opts.now_unix_secs >= opts.leeway_secs
                 && exp <= opts.now_unix_secs - opts.leeway_secs {
-                return Error(jwk.Expired)
+                return Error(Expired)
             }
         }
     }
@@ -447,46 +174,46 @@ pub fn validate(c: Claims, opts: ValidationOptions) -> Result[(), jwk.Error] noa
     if opts.validate_nbf {
         if let Some(nbf) = c.nbf {
             if nbf > future {
-                return Error(jwk.NotYetValid)
+                return Error(NotYetValid)
             }
         }
     }
     if opts.validate_iat {
         if let Some(iat) = c.iat {
             if iat > future {
-                return Error(jwk.NotYetValid)
+                return Error(NotYetValid)
             }
         }
     }
 
     if list.len(opts.expected_iss) > 0 {
         let Some(have) = view c.iss else {
-            return Error(jwk.MissingClaim(jwk.Iss))
+            return Error(Missing(Iss))
         }
         if !list.contains(opts.expected_iss, have) {
-            return Error(jwk.Mismatch(jwk.Iss))
+            return Error(Mismatch(Iss))
         }
     }
 
     if let Some(want_sub) = view opts.expected_sub {
         let Some(have_sub) = view c.sub else {
-            return Error(jwk.MissingClaim(jwk.Sub))
+            return Error(Missing(Sub))
         }
         if have_sub != want_sub {
-            return Error(jwk.Mismatch(jwk.Sub))
+            return Error(Mismatch(Sub))
         }
     }
 
     // RFC 7519 section 4.1.3.
     if list.len(opts.expected_aud) > 0 {
-        if !c.has_aud {
-            return Error(jwk.MissingClaim(jwk.Aud))
+        if list.is_empty(c.aud) {
+            return Error(Missing(Aud))
         }
         if !any_aud_matches(c.aud, opts.expected_aud) {
-            return Error(jwk.Mismatch(jwk.Aud))
+            return Error(Mismatch(Aud))
         }
-    } else if opts.reject_unexpected_aud && c.has_aud {
-        return Error(jwk.Mismatch(jwk.Aud))
+    } else if opts.reject_unexpected_aud && !list.is_empty(c.aud) {
+        return Error(Mismatch(Aud))
     }
 
     Ok(())
