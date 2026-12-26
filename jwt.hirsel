@@ -12,7 +12,7 @@ pub type Jwt: key + send {
 fn finish_jwt(take verified: jws.Jws, opts: claims.ValidationOptions) -> Result[Jwt, jwk.Error] {
     let jws.Jws(header: header, payload: payload) = take verified
     let text = jws.decode_utf8(take payload)?
-    let parsed = claims.parse(text)?
+    let parsed = claims.parse_owned(take text)?
     claims.validate(parsed, opts)?
     Ok(Jwt(header: take header, claims: take parsed))
 }
@@ -80,13 +80,21 @@ pub fn verify_with(
 
 fn build_jwt_header(alg: jwk.Alg, kid: Option[String]) -> Result[String, jwk.Error] {
     let alg_text = jwk.alg_name(alg)
-    let mut header = string.from("{\"alg\":\"")
+    let extra_cap = match view kid {
+        Some(kid_val) => {
+            let klen = string.byte_len(kid_val)
+            if klen > jws.MAX_TOKEN {
+                return Error(jwk.Malformed(jwk.Size))
+            }
+            9 + klen
+        },
+        None => 0,
+    }
+    let mut header = string.with_capacity(28 + extra_cap)
+    string.push(mut header, "{\"alg\":\"")
     string.push(mut header, alg_text)
     string.push(mut header, "\",\"typ\":\"JWT\"")
     if let Some(kid_val) = view kid {
-        if string.byte_len(kid_val) > jws.MAX_TOKEN {
-            return Error(jwk.Malformed(jwk.Size))
-        }
         string.push(mut header, ",\"kid\":")
         std.json.push_quoted(mut header, kid_val)
     }
@@ -110,8 +118,8 @@ pub fn sign_with(
         string.byte_len(claims_json),
         jws.minimum_signature_len(alg),
     )?
-    let _ = claims.parse(claims_json)?
-    jws.sign_with(alg, mut out, header, string.as_bytes(claims_json), signer)
+    claims.validate_json(claims_json)?
+    jws.sign_trusted_header(alg, mut out, header, string.as_bytes(claims_json), signer)
 }
 
 /// Signs a validated claims JSON object with `key` under `alg` (`Hs256`,
@@ -123,13 +131,12 @@ pub fn sign_hmac(
     mut out: String,
     claims_json: String,
 ) -> Result[(), jwk.Error] {
-    sign_with(
-        alg,
-        jwk.hmac_kid(key),
-        mut out,
-        claims_json,
-        fn(a: jwk.Alg, input: Bytes) -> Result[Bytes, jwk.Error] {
-            jwk.sign_hmac_bytes(key, a, input)
-        },
-    )
+    let header = build_jwt_header(alg, jwk.hmac_kid(key))?
+    jws.check_token_size(
+        string.byte_len(header),
+        string.byte_len(claims_json),
+        jws.minimum_signature_len(alg),
+    )?
+    claims.validate_json(claims_json)?
+    jws.sign_hmac_trusted(key, alg, mut out, header, string.as_bytes(claims_json))
 }

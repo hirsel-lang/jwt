@@ -112,24 +112,39 @@ pub fn alg_name(a: Alg) -> String noalloc {
 
 /// Parses a JWS `"alg"` name. `"none"` and all unsupported names return `None`.
 pub fn parse_alg(s: String) -> Option[Alg] noalloc {
-    if s == "HS256" {
-        Some(Hs256)
-    } else if s == "HS384" {
-        Some(Hs384)
-    } else if s == "HS512" {
-        Some(Hs512)
-    } else if s == "EdDSA" {
-        Some(EdDsa)
-    } else if s == "ES256" {
-        Some(Es256)
-    } else if s == "ES384" {
-        Some(Es384)
-    } else if s == "RS256" {
-        Some(Rs256)
-    } else if s == "PS256" {
-        Some(Ps256)
-    } else {
-        None
+    if string.byte_len(s) != 5 {
+        return None
+    }
+    match string.as_bytes(s)[0] {
+        b'H' => if s == "HS256" {
+            Some(Hs256)
+        } else if s == "HS384" {
+            Some(Hs384)
+        } else if s == "HS512" {
+            Some(Hs512)
+        } else {
+            None
+        },
+        b'E' => if s == "ES256" {
+            Some(Es256)
+        } else if s == "EdDSA" {
+            Some(EdDsa)
+        } else if s == "ES384" {
+            Some(Es384)
+        } else {
+            None
+        },
+        b'R' => if s == "RS256" {
+            Some(Rs256)
+        } else {
+            None
+        },
+        b'P' => if s == "PS256" {
+            Some(Ps256)
+        } else {
+            None
+        },
+        _ => None,
     }
 }
 
@@ -335,10 +350,15 @@ pub fn hmac_use(k: HmacKey) -> Option[String] {
 
 const KID_INDEX_THRESHOLD: u64 = 8
 
-fn kid_index[T](
-    keys: List[T],
-    key_id: scoped fn(T) -> Option[String],
-) -> Option[Map[String, Option[u64]]] {
+fn insert_kid_slot(mut index: Map[String, Option[u64]], kid: String, i: u64) {
+    match option.copied(map.get(index, kid)) {
+        None => map.insert(mut index, clone(kid), Some(i)),
+        Some(Some(_)) => map.insert(mut index, clone(kid), None),
+        Some(None) => {},
+    }
+}
+
+fn kid_index_public(keys: List[PublicKey]) -> Option[Map[String, Option[u64]]] {
     let n = list.len(keys)
     if n < KID_INDEX_THRESHOLD {
         return None
@@ -346,13 +366,23 @@ fn kid_index[T](
     let mut index: Map[String, Option[u64]] = map.new()
     map.reserve(mut index, n)
     for i in 0u64 .. n {
-        if let Some(take kid) = key_id(keys[i]) {
-            let slot = if map.contains(index, kid) {
-                None
-            } else {
-                Some(i)
-            }
-            map.insert(mut index, take kid, slot)
+        if let Some(kid) = view keys[i].kid {
+            insert_kid_slot(mut index, kid, i)
+        }
+    }
+    Some(take index)
+}
+
+fn kid_index_hmac(keys: List[HmacKey]) -> Option[Map[String, Option[u64]]] {
+    let n = list.len(keys)
+    if n < KID_INDEX_THRESHOLD {
+        return None
+    }
+    let mut index: Map[String, Option[u64]] = map.new()
+    map.reserve(mut index, n)
+    for i in 0u64 .. n {
+        if let Some(kid) = view keys[i].kid {
+            insert_kid_slot(mut index, kid, i)
         }
     }
     Some(take index)
@@ -360,7 +390,7 @@ fn kid_index[T](
 
 /// Builds a `PublicKeys` set from a caller-provided list of keys.
 pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys {
-    let by_kid = kid_index(keys, public_kid)
+    let by_kid = kid_index_public(keys)
     PublicKeys(keys: take keys, by_kid: take by_kid)
 }
 
@@ -371,7 +401,7 @@ pub fn public_len(keys: PublicKeys) -> u64 noalloc {
 
 /// Builds an `HmacKeys` set from a caller-provided list of keys.
 pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys {
-    let by_kid = kid_index(keys, hmac_kid)
+    let by_kid = kid_index_hmac(keys)
     HmacKeys(keys: take keys, by_kid: take by_kid)
 }
 
@@ -395,22 +425,57 @@ fn sole_key[T: shareable](keys: List[T]) -> Result[T, Error] {
     }
 }
 
-fn find_key_index[T](
-    keys: List[T],
-    by_kid: Option[Map[String, Option[u64]]],
-    want: String,
-    matches: scoped fn(T, String) -> bool,
-) -> Result[u64, Error] {
-    if let Some(index) = view by_kid {
-        return match option.copied(map.get(index, want)) {
-            Some(Some(i)) => Ok(i),
+fn public_matches_filter(k: PublicKey, alg: Option[Alg], usage: Option[String]) -> bool noalloc {
+    let alg_ok = match alg {
+        Some(want) => {
+            let family_ok = material_family(k.material) == alg_family(want)
+            let pin_ok = k.alg == None || k.alg == Some(want)
+            family_ok && pin_ok
+        },
+        None => true,
+    }
+    if !alg_ok {
+        return false
+    }
+    match view usage {
+        Some(want) => opt_eq(k.usage, want),
+        None => true,
+    }
+}
+
+fn hmac_matches_filter(k: HmacKey, alg: Option[Alg], usage: Option[String]) -> bool noalloc {
+    let alg_ok = match alg {
+        Some(want) => match hmac_min_key_len(want) {
+            Some(min_len) => {
+                let pin_ok = k.alg == None || k.alg == Some(want)
+                pin_ok && list.len(k.key) >= min_len
+            },
+            None => false,
+        },
+        None => true,
+    }
+    if !alg_ok {
+        return false
+    }
+    match view usage {
+        Some(want) => opt_eq(k.usage, want),
+        None => true,
+    }
+}
+
+/// Looks up the single public key matching `kid`. Returns `NoKey` if none
+/// match and `AmbiguousKey` if more than one key shares `kid`.
+pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error] {
+    if let Some(index) = view keys.by_kid {
+        return match option.copied(map.get(index, kid)) {
+            Some(Some(i)) => Ok(clone(keys.keys[i])),
             Some(None) => Error(AmbiguousKey),
             None => Error(NoKey),
         }
     }
     let mut hit: Option[u64] = None
-    for i in 0 .. list.len(keys) {
-        if matches(keys[i], want) {
+    for i in 0u64 .. list.len(keys.keys) {
+        if opt_eq(keys.keys[i].kid, kid) {
             if hit != None {
                 return Error(AmbiguousKey)
             }
@@ -418,23 +483,9 @@ fn find_key_index[T](
         }
     }
     match hit {
-        Some(i) => Ok(i),
+        Some(i) => Ok(clone(keys.keys[i])),
         None => Error(NoKey),
     }
-}
-
-/// Looks up the single public key matching `kid`. Returns `NoKey` if none
-/// match and `AmbiguousKey` if more than one key shares `kid`.
-pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error] {
-    let i = find_key_index(
-        keys.keys,
-        keys.by_kid,
-        kid,
-        fn(k: PublicKey, want: String) -> bool {
-            opt_eq(k.kid, want)
-        },
-    )?
-    Ok(clone(keys.keys[i]))
 }
 
 /// Filters `keys` by optional `kid`, `alg`, and `use` criteria.
@@ -447,25 +498,28 @@ pub fn filter_public(
     alg: Option[Alg],
     usage: Option[String],
 ) -> PublicKeys {
+    if let Some(want) = view kid {
+        if let Some(index) = view keys.by_kid {
+            match option.copied(map.get(index, want)) {
+                None => return PublicKeys(keys: list.new(), by_kid: None),
+                Some(Some(i)) => {
+                    let mut out: List[PublicKey] = list.new()
+                    if public_matches_filter(keys.keys[i], alg, usage) {
+                        list.push(mut out, clone(keys.keys[i]))
+                    }
+                    return PublicKeys(keys: take out, by_kid: None)
+                },
+                Some(None) => {},
+            }
+        }
+    }
     let mut out: List[PublicKey] = list.new()
     for k in keys.keys {
         let kid_ok = match view kid {
             Some(want) => opt_eq(k.kid, want),
             None => true,
         }
-        let alg_ok = match alg {
-            Some(want) => {
-                let family_ok = material_family(k.material) == alg_family(want)
-                let pin_ok = k.alg == None || k.alg == Some(want)
-                family_ok && pin_ok
-            },
-            None => true,
-        }
-        let use_ok = match view usage {
-            Some(want) => opt_eq(k.usage, want),
-            None => true,
-        }
-        if kid_ok && alg_ok && use_ok {
+        if kid_ok && public_matches_filter(k, alg, usage) {
             list.push(mut out, clone(k))
         }
     }
@@ -475,15 +529,26 @@ pub fn filter_public(
 /// Looks up the single HMAC key matching `kid`. Returns `NoKey` if none match
 /// and `AmbiguousKey` if more than one key shares `kid`.
 pub fn find_hmac_by_kid(keys: HmacKeys, kid: String) -> Result[HmacKey, Error] {
-    let i = find_key_index(
-        keys.keys,
-        keys.by_kid,
-        kid,
-        fn(k: HmacKey, want: String) -> bool {
-            opt_eq(k.kid, want)
-        },
-    )?
-    Ok(clone(keys.keys[i]))
+    if let Some(index) = view keys.by_kid {
+        return match option.copied(map.get(index, kid)) {
+            Some(Some(i)) => Ok(clone(keys.keys[i])),
+            Some(None) => Error(AmbiguousKey),
+            None => Error(NoKey),
+        }
+    }
+    let mut hit: Option[u64] = None
+    for i in 0u64 .. list.len(keys.keys) {
+        if opt_eq(keys.keys[i].kid, kid) {
+            if hit != None {
+                return Error(AmbiguousKey)
+            }
+            hit = Some(i)
+        }
+    }
+    match hit {
+        Some(i) => Ok(clone(keys.keys[i])),
+        None => Error(NoKey),
+    }
 }
 
 /// Filters `keys` by optional `kid`, `alg`, and `use` criteria.
@@ -493,27 +558,28 @@ pub fn filter_hmac(
     alg: Option[Alg],
     usage: Option[String],
 ) -> HmacKeys {
+    if let Some(want) = view kid {
+        if let Some(index) = view keys.by_kid {
+            match option.copied(map.get(index, want)) {
+                None => return HmacKeys(keys: list.new(), by_kid: None),
+                Some(Some(i)) => {
+                    let mut out: List[HmacKey] = list.new()
+                    if hmac_matches_filter(keys.keys[i], alg, usage) {
+                        list.push(mut out, clone(keys.keys[i]))
+                    }
+                    return HmacKeys(keys: take out, by_kid: None)
+                },
+                Some(None) => {},
+            }
+        }
+    }
     let mut out: List[HmacKey] = list.new()
     for k in keys.keys {
         let kid_ok = match view kid {
             Some(want) => opt_eq(k.kid, want),
             None => true,
         }
-        let alg_ok = match alg {
-            Some(want) => match hmac_min_key_len(want) {
-                Some(min_len) => {
-                    let pin_ok = k.alg == None || k.alg == Some(want)
-                    pin_ok && list.len(k.key) >= min_len
-                },
-                None => false,
-            },
-            None => true,
-        }
-        let use_ok = match view usage {
-            Some(want) => opt_eq(k.usage, want),
-            None => true,
-        }
-        if kid_ok && alg_ok && use_ok {
+        if kid_ok && hmac_matches_filter(k, alg, usage) {
             list.push(mut out, clone(k))
         }
     }
@@ -602,14 +668,66 @@ pkg fn sign_hmac_bytes(k: HmacKey, alg: Alg, signing_input: Bytes) -> Result[Byt
     }
 }
 
+pkg fn append_hmac_b64url(k: HmacKey, alg: Alg, from: u64, mut out: String) -> Result[u64, Error] {
+    let Some(min_len) = hmac_min_key_len(alg) else {
+        return Error(WrongKey)
+    }
+    admit_key(alg, Mac, k.alg)?
+    if list.len(k.key) < min_len {
+        return Error(KeyTooShort)
+    }
+    let end = string.byte_len(out)
+    match alg {
+        Hs256 => {
+            let tag = std.hmac.sha256(k.key, string.as_bytes(string.slice(out, from, end)))
+            string.push(mut out, ".")
+            std.base64.encode_url(mut out, bytebuf.view_inline(tag, 0, 32), false)
+            Ok(32)
+        },
+        Hs384 => {
+            let tag = std.hmac.sha384(k.key, string.as_bytes(string.slice(out, from, end)))
+            string.push(mut out, ".")
+            std.base64.encode_url(mut out, bytebuf.view_inline(tag, 0, 48), false)
+            Ok(48)
+        },
+        Hs512 => {
+            let tag = std.hmac.sha512(k.key, string.as_bytes(string.slice(out, from, end)))
+            string.push(mut out, ".")
+            std.base64.encode_url(mut out, bytebuf.view_inline(tag, 0, 64), false)
+            Ok(64)
+        },
+        _ => Error(WrongKey),
+    }
+}
+
 pkg fn verify_hmac_bytes(
     k: HmacKey,
     alg: Alg,
     signing_input: Bytes,
     signature: Bytes,
-) -> Result[bool, Error] {
-    let expected = sign_hmac_bytes(k, alg, signing_input)?
-    Ok(std.hmac.equal(expected, signature))
+) -> Result[bool, Error] noalloc {
+    let Some(min_len) = hmac_min_key_len(alg) else {
+        return Error(WrongKey)
+    }
+    admit_key(alg, Mac, k.alg)?
+    if list.len(k.key) < min_len {
+        return Error(KeyTooShort)
+    }
+    match alg {
+        Hs256 => {
+            let tag = std.hmac.sha256(k.key, signing_input)
+            Ok(std.hmac.equal(bytebuf.view_inline(tag, 0, 32), signature))
+        },
+        Hs384 => {
+            let tag = std.hmac.sha384(k.key, signing_input)
+            Ok(std.hmac.equal(bytebuf.view_inline(tag, 0, 48), signature))
+        },
+        Hs512 => {
+            let tag = std.hmac.sha512(k.key, signing_input)
+            Ok(std.hmac.equal(bytebuf.view_inline(tag, 0, 64), signature))
+        },
+        _ => Error(WrongKey),
+    }
 }
 
 pkg fn json_fault(take _e: std.json.Error) -> Error noalloc {
@@ -633,8 +751,116 @@ pkg fn decode_object[T](
     if !object_start(text) {
         return Error(Malformed(NotObject))
     }
-    let _ = std.json.size(text) ?=> json_fault
     Ok(std.json.decode(text, read) ?=> json_fault)
+}
+
+pkg fn record_extra_name(
+    mut first: Option[String],
+    mut names: Option[std.set.Set[String]],
+    mut dup: bool,
+    key: String,
+) {
+    if let Some(mut set) = names {
+        if !std.set.insert(mut set, clone(key)) {
+            dup = true
+        }
+        return
+    }
+    if first == None {
+        first = Some(clone(key))
+        return
+    }
+    if opt_eq(first, key) {
+        dup = true
+        return
+    }
+    let mut set: std.set.Set[String] = std.set.new()
+    if let Some(prev) = view first {
+        let _ = std.set.insert(mut set, clone(prev))
+    }
+    first = None
+    let _ = std.set.insert(mut set, clone(key))
+    names = Some(take set)
+}
+
+const B64URL_VALUES: Inline[u8, 256] = b64url_table()
+
+fn b64url_table() -> Inline[u8, 256] noalloc {
+    let mut values: Inline[u8, 256] = [255; 256]
+    for i in 0u8 .. 26 {
+        values[b'A' + i] = i
+        values[b'a' + i] = 26 + i
+    }
+    for i in 0u8 .. 10 {
+        values[b'0' + i] = 52 + i
+    }
+    values[b'-'] = 62
+    values[b'_'] = 63
+    values
+}
+
+const B64URL_HIGH_CLASS: Inline[
+    u8,
+    16,
+] = [32, 32, 1, 2, 4, 8, 4, 16, 32, 32, 32, 32, 32, 32, 32, 32]
+
+const B64URL_LOW_FORBIDDEN: Inline[
+    u8,
+    16,
+] = [37, 33, 33, 33, 33, 33, 33, 33, 33, 33, 35, 59, 59, 58, 59, 51]
+
+fn valid_b64url_simd(b: Bytes, full: u64) -> bool noalloc {
+    let high_tbl: Simd[u8, 16] = simd.from(B64URL_HIGH_CLASS)
+    let low_tbl: Simd[u8, 16] = simd.from(B64URL_LOW_FORBIDDEN)
+    let mask15: Simd[u8, 16] = simd.splat(15u8)
+    let mut bad: Simd[u8, 16] = simd.splat(0u8)
+    let mut i: u64 = 0
+    while i + 16 < full {
+        let v: Simd[u8, 16] = list.lanes(b, i)
+        bad |= simd.swizzle(high_tbl, v >> 4) & simd.swizzle(low_tbl, v & mask15)
+        i += 16
+    }
+    let tail: Simd[u8, 16] = list.lanes(b, full - 16)
+    bad |= simd.swizzle(high_tbl, tail >> 4) & simd.swizzle(low_tbl, tail & mask15)
+    !simd.any(bad)
+}
+
+pkg fn valid_b64url(b: Bytes) -> bool noalloc {
+    let n = list.len(b)
+    let tail = n & 3
+    if tail == 1 {
+        return false
+    }
+    let full = n - tail
+    if tail > 0 {
+        let a = B64URL_VALUES[b[full]]
+        let c = B64URL_VALUES[b[full + 1]]
+        let d: u8 = if tail == 3 {
+            B64URL_VALUES[b[full + 2]]
+        } else {
+            0
+        }
+        if (a | c | d) == 255 || (tail == 2 && (c & 15) != 0) || (d & 3) != 0 {
+            return false
+        }
+    }
+    if full >= 16 {
+        return valid_b64url_simd(b, full)
+    }
+    let mut i: u64 = 0
+    while i < full {
+        if (
+            B64URL_VALUES[b[i]]
+                | B64URL_VALUES[b[i + 1]]
+                | B64URL_VALUES[b[i + 2]]
+                | B64URL_VALUES[b[i + 3]]
+        )
+            == 255 {
+            return false
+        }
+        i += 4
+    }
+    true
 }
 
 pkg fn read_text(s: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
@@ -664,7 +890,8 @@ type JwkSeen {
     private: bool,
     dup: bool,
     seen_bits: u32,
-    extra_names: std.set.Set[String],
+    extra_first: Option[String],
+    extra_names: Option[std.set.Set[String]],
 }
 
 fn read_jwk_seen(s: String, mut c: std.json.Cursor) -> Result[JwkSeen, std.json.Error] {
@@ -683,7 +910,8 @@ fn read_jwk_seen(s: String, mut c: std.json.Cursor) -> Result[JwkSeen, std.json.
         private: false,
         dup: false,
         seen_bits: 0,
-        extra_names: std.set.new(),
+        extra_first: None,
+        extra_names: None,
     )
     std.json.record_of(
         s,
@@ -695,63 +923,131 @@ fn read_jwk_seen(s: String, mut c: std.json.Cursor) -> Result[JwkSeen, std.json.
             mut v: std.json.Cursor,
             mut j: JwkSeen,
         ) -> Result[(), std.json.Error] {
-            let bit = if key == "kty" {
-                j.kty = Some(read_text(input, mut v)?)
-                1u32
-            } else if key == "crv" {
-                j.crv = Some(read_text(input, mut v)?)
-                2u32
-            } else if key == "alg" {
-                j.alg = Some(read_text(input, mut v)?)
-                4u32
-            } else if key == "use" {
-                j.usage = Some(read_text(input, mut v)?)
-                8u32
-            } else if key == "key_ops" {
-                j.ops = Some(text_list(input, mut v)?)
-                16u32
-            } else if key == "kid" {
-                j.kid = Some(read_text(input, mut v)?)
-                32u32
-            } else if key == "x" {
-                j.x = Some(read_text(input, mut v)?)
-                64u32
-            } else if key == "y" {
-                j.y = Some(read_text(input, mut v)?)
-                128u32
-            } else if key == "n" {
-                j.n = Some(read_text(input, mut v)?)
-                256u32
-            } else if key == "e" {
-                j.e = Some(read_text(input, mut v)?)
-                512u32
-            } else if key == "k" {
-                j.k = Some(read_text(input, mut v)?)
-                1024u32
-            } else {
-                std.json.skip_value(input, mut v)?
-                let private_bit = if key == "d" {
-                    1u32 << 11
-                } else if key == "p" {
-                    1u32 << 12
-                } else if key == "q" {
-                    1u32 << 13
-                } else if key == "dp" {
-                    1u32 << 14
-                } else if key == "dq" {
-                    1u32 << 15
-                } else if key == "qi" {
-                    1u32 << 16
-                } else if key == "oth" {
-                    1u32 << 17
-                } else {
-                    if !std.set.insert(mut j.extra_names, clone(key)) {
-                        j.dup = true
+            let kb = string.as_bytes(key)
+            let klen = list.len(kb)
+            let bit: u32 = match klen {
+                1 => match kb[0] {
+                    b'x' => {
+                        j.x = Some(read_text(input, mut v)?)
+                        64u32
+                    },
+                    b'y' => {
+                        j.y = Some(read_text(input, mut v)?)
+                        128u32
+                    },
+                    b'n' => {
+                        j.n = Some(read_text(input, mut v)?)
+                        256u32
+                    },
+                    b'e' => {
+                        j.e = Some(read_text(input, mut v)?)
+                        512u32
+                    },
+                    b'k' => {
+                        j.k = Some(read_text(input, mut v)?)
+                        1024u32
+                    },
+                    b'd' => {
+                        std.json.skip_value(input, mut v)?
+                        j.private = true
+                        1u32 << 11
+                    },
+                    b'p' => {
+                        std.json.skip_value(input, mut v)?
+                        j.private = true
+                        1u32 << 12
+                    },
+                    b'q' => {
+                        std.json.skip_value(input, mut v)?
+                        j.private = true
+                        1u32 << 13
+                    },
+                    _ => {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
+                    },
+                },
+                2 => {
+                    std.json.skip_value(input, mut v)?
+                    if key == "dp" {
+                        j.private = true
+                        1u32 << 14
+                    } else if key == "dq" {
+                        j.private = true
+                        1u32 << 15
+                    } else if key == "qi" {
+                        j.private = true
+                        1u32 << 16
+                    } else {
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
                     }
+                },
+                3 => match kb[0] {
+                    b'k' => if key == "kty" {
+                        j.kty = Some(read_text(input, mut v)?)
+                        1u32
+                    } else if key == "kid" {
+                        j.kid = Some(read_text(input, mut v)?)
+                        32u32
+                    } else {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
+                    },
+                    b'c' => if key == "crv" {
+                        j.crv = Some(read_text(input, mut v)?)
+                        2u32
+                    } else {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
+                    },
+                    b'a' => if key == "alg" {
+                        j.alg = Some(read_text(input, mut v)?)
+                        4u32
+                    } else {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
+                    },
+                    b'u' => if key == "use" {
+                        j.usage = Some(read_text(input, mut v)?)
+                        8u32
+                    } else {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
+                    },
+                    b'o' => if key == "oth" {
+                        std.json.skip_value(input, mut v)?
+                        j.private = true
+                        1u32 << 17
+                    } else {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
+                    },
+                    _ => {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                        return Ok(())
+                    },
+                },
+                7 => if key == "key_ops" {
+                    j.ops = Some(text_list(input, mut v)?)
+                    16u32
+                } else {
+                    std.json.skip_value(input, mut v)?
+                    record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
                     return Ok(())
-                }
-                j.private = true
-                private_bit
+                },
+                _ => {
+                    std.json.skip_value(input, mut v)?
+                    record_extra_name(mut j.extra_first, mut j.extra_names, mut j.dup, key)
+                    return Ok(())
+                },
             }
             if (j.seen_bits & bit) != 0 {
                 j.dup = true
@@ -778,17 +1074,14 @@ fn decode_b64_member(m: Option[String]) -> Result[Bytes, Error] {
     }
 }
 
-fn check_b64_member(m: Option[String]) -> Result[String, Error] {
-    match view m {
-        Some(text) => {
-            if string.byte_len(text) == 0 {
+fn check_b64_member(take m: Option[String]) -> Result[String, Error] noalloc {
+    match take m {
+        Some(take text) => {
+            let b = string.as_bytes(text)
+            if list.len(b) == 0 || !valid_b64url(b) {
                 return Error(BadKey)
             }
-            let mut b: Bytes = list.new()
-            if !std.base64.decode_url(mut b, string.as_bytes(text), false) {
-                return Error(BadKey)
-            }
-            Ok(clone(text))
+            Ok(take text)
         },
         None => Error(BadKey),
     }
@@ -797,22 +1090,66 @@ fn check_b64_member(m: Option[String]) -> Result[String, Error] {
 fn check_key_ops(usage: Option[String], ops: List[String]) -> Result[(), Error] {
     let sig = opt_eq(usage, "sig")
     let enc = opt_eq(usage, "enc")
-    let mut names: std.set.Set[String] = std.set.new()
+    let mut seen_bits: u8 = 0
+    let mut extra_first: Option[String] = None
+    let mut extra_names: Option[std.set.Set[String]] = None
+    let mut dup = false
     for op in ops {
-        if !std.set.insert(mut names, clone(op)) {
-            return Error(BadKey)
+        let bit: u8 = if op == "verify" {
+            if enc {
+                return Error(BadKey)
+            }
+            1u8
+        } else if op == "sign" {
+            if enc {
+                return Error(BadKey)
+            }
+            2u8
+        } else if op == "encrypt" {
+            if sig {
+                return Error(BadKey)
+            }
+            4u8
+        } else if op == "decrypt" {
+            if sig {
+                return Error(BadKey)
+            }
+            8u8
+        } else if op == "wrapKey" {
+            if sig {
+                return Error(BadKey)
+            }
+            16u8
+        } else if op == "unwrapKey" {
+            if sig {
+                return Error(BadKey)
+            }
+            32u8
+        } else if op == "deriveKey" {
+            if sig {
+                return Error(BadKey)
+            }
+            64u8
+        } else if op == "deriveBits" {
+            if sig {
+                return Error(BadKey)
+            }
+            128u8
+        } else {
+            if sig || enc {
+                return Error(BadKey)
+            }
+            record_extra_name(mut extra_first, mut extra_names, mut dup, op)
+            if dup {
+                return Error(BadKey)
+            }
+            0u8
         }
-        if sig && op != "sign" && op != "verify" {
-            return Error(BadKey)
-        }
-        if enc
-            && op != "encrypt"
-            && op != "decrypt"
-            && op != "wrapKey"
-            && op != "unwrapKey"
-            && op != "deriveKey"
-            && op != "deriveBits" {
-            return Error(BadKey)
+        if bit != 0 {
+            if (seen_bits & bit) != 0 {
+                return Error(BadKey)
+            }
+            seen_bits |= bit
         }
     }
     Ok(())
@@ -849,6 +1186,32 @@ fn jwk_policy(j: JwkSeen, public_only: bool) -> Result[Option[Option[Alg]], Erro
     }
 }
 
+fn decode_ec_point(
+    x: Option[String],
+    y: Option[String],
+    coord_len: u64,
+    b64_len: u64,
+) -> Result[Bytes, Error] {
+    let Some(x_text) = view x else {
+        return Error(BadKey)
+    }
+    let Some(y_text) = view y else {
+        return Error(BadKey)
+    }
+    if string.byte_len(x_text) != b64_len || string.byte_len(y_text) != b64_len {
+        return Error(BadKey)
+    }
+    let mut point: Bytes = list.with_capacity(1 + coord_len * 2)
+    list.push(mut point, 4u8)
+    if !std.base64.decode_url(mut point, string.as_bytes(x_text), false) {
+        return Error(BadKey)
+    }
+    if !std.base64.decode_url(mut point, string.as_bytes(y_text), false) {
+        return Error(BadKey)
+    }
+    Ok(take point)
+}
+
 fn jwk_public_key(take j: JwkSeen, pin: Option[Alg]) -> Result[Option[PublicKey], Error] {
     let JwkSeen(
         kty: kty,
@@ -865,15 +1228,31 @@ fn jwk_public_key(take j: JwkSeen, pin: Option[Alg]) -> Result[Option[PublicKey]
         private: _,
         dup: _,
         seen_bits: _,
+        extra_first: _,
         extra_names: _,
     ) = take j
-    let material = if opt_eq(kty, "RSA") {
+    let Some(kind) = view kty else {
+        return Ok(None)
+    }
+    let material = if kind == "RSA" {
         rsa_material(decode_b64_member(n)?, decode_b64_member(e)?)?
-    } else if opt_eq(kty, "EC") && opt_eq(crv, "P-256") {
-        p256_material(decode_b64_member(x)?, decode_b64_member(y)?)?
-    } else if opt_eq(kty, "EC") && opt_eq(crv, "P-384") {
-        p384_material(decode_b64_member(x)?, decode_b64_member(y)?)?
-    } else if opt_eq(kty, "OKP") && opt_eq(crv, "Ed25519") {
+    } else if kind == "EC" {
+        if opt_eq(crv, "P-256") {
+            let point = decode_ec_point(x, y, 32, 43)?
+            if !p256_on_curve(list.slice(point, 1, 33), list.slice(point, 33, 65)) {
+                return Error(BadKey)
+            }
+            EcP256Point(take point)
+        } else if opt_eq(crv, "P-384") {
+            let point = decode_ec_point(x, y, 48, 64)?
+            if !p384_on_curve(list.slice(point, 1, 49), list.slice(point, 49, 97)) {
+                return Error(BadKey)
+            }
+            EcP384Point(take point)
+        } else {
+            return Ok(None)
+        }
+    } else if kind == "OKP" && opt_eq(crv, "Ed25519") {
         ed25519_material(decode_b64_member(x)?)?
     } else {
         return Ok(None)
@@ -914,6 +1293,7 @@ fn jwk_hmac_usable(take j: JwkSeen) -> Result[Option[HmacKey], Error] {
         private: _,
         dup: _,
         seen_bits: _,
+        extra_first: _,
         extra_names: _,
     ) = take j
     let raw = decode_b64_member(k)?
@@ -959,37 +1339,13 @@ pub fn parse_hmac_jwk(text: String) -> Result[HmacKey, Error] {
     read_jwk(text, jwk_hmac_usable)
 }
 
-type SetSeen {
-    keys: Option[List[JwkSeen]],
+type SetDecode[T] {
+    keys: Option[List[T]],
+    seen_keys: bool,
     dup: bool,
-    names: std.set.Set[String],
-}
-
-fn read_set_seen(s: String, mut c: std.json.Cursor) -> Result[SetSeen, std.json.Error] {
-    let seed = SetSeen(keys: None, dup: false, names: std.set.new())
-    std.json.record_of(
-        s,
-        mut c,
-        take seed,
-        fn(
-            key: String,
-            input: String,
-            mut v: std.json.Cursor,
-            mut st: SetSeen,
-        ) -> Result[(), std.json.Error] {
-            if !std.set.insert(mut st.names, clone(key)) {
-                st.dup = true
-            }
-            if key == "keys" {
-                let mut keys: List[JwkSeen] = list.new()
-                std.json.list_of(mut keys, input, mut v, read_jwk_seen)?
-                st.keys = Some(take keys)
-            } else {
-                std.json.skip_value(input, mut v)?
-            }
-            Ok(())
-        },
-    )
+    err: Option[Error],
+    extra_first: Option[String],
+    extra_names: Option[std.set.Set[String]],
 }
 
 fn read_jwks[T](
@@ -999,23 +1355,86 @@ fn read_jwks[T](
     if string.byte_len(text) > MAX_JWKS {
         return Error(Malformed(Size))
     }
-    let seen = decode_object(text, read_set_seen)?
-    let SetSeen(keys: raw, dup: dup, names: _) = take seen
+    let seen = decode_object(
+        text,
+        fn(s: String, mut c: std.json.Cursor) -> Result[SetDecode[T], std.json.Error] {
+            let seed: SetDecode[
+                T,
+            ] = SetDecode(
+                keys: None,
+                seen_keys: false,
+                dup: false,
+                err: None,
+                extra_first: None,
+                extra_names: None,
+            )
+            std.json.record_of(
+                s,
+                mut c,
+                take seed,
+                fn(
+                    key: String,
+                    input: String,
+                    mut v: std.json.Cursor,
+                    mut st: SetDecode[T],
+                ) -> Result[(), std.json.Error] {
+                    if key == "keys" {
+                        if st.seen_keys {
+                            st.dup = true
+                        }
+                        st.seen_keys = true
+                        let mut out: List[T] = list.new()
+                        let mut first_err: Option[Error] = None
+                        std.json.visit_array(
+                            input,
+                            mut v,
+                            fn(
+                                _idx: u64,
+                                elem_in: String,
+                                mut elem_c: std.json.Cursor,
+                            ) -> Result[std.json.VisitControl, std.json.Error] {
+                                let j = read_jwk_seen(elem_in, mut elem_c)?
+                                if first_err == None {
+                                    match decode(take j) {
+                                        Ok(Some(take k)) => list.push(mut out, take k),
+                                        Ok(None) => {},
+                                        Error(e) => {
+                                            first_err = Some(e)
+                                        },
+                                    }
+                                }
+                                Ok(std.json.Continue)
+                            },
+                        )?
+                        st.keys = Some(take out)
+                        st.err = first_err
+                    } else {
+                        std.json.skip_value(input, mut v)?
+                        record_extra_name(mut st.extra_first, mut st.extra_names, mut st.dup, key)
+                    }
+                    Ok(())
+                },
+            )
+        },
+    )?
+    let SetDecode(
+        keys: raw,
+        seen_keys: _,
+        dup: dup,
+        err: err,
+        extra_first: _,
+        extra_names: _,
+    ) = take seen
     if dup {
         return Error(Malformed(Duplicate))
     }
-    let Some(take raw_keys) = take raw else {
-        return Error(BadKey)
+    if let Some(e) = err {
+        return Error(e)
     }
-    let mut keys: List[T] = list.new()
-    for take j in take raw_keys {
-        let usable = decode(take j)?
-        match take usable {
-            Some(take k) => list.push(mut keys, take k),
-            None => {},
-        }
+    match take raw {
+        Some(take keys) => Ok(take keys),
+        None => Error(BadKey),
     }
-    Ok(take keys)
 }
 
 /// Parses a public JWK Set (`{"keys": [...]}`). Keys not usable for JWS
@@ -1031,52 +1450,52 @@ pub fn parse_hmac_jwks(text: String) -> Result[HmacKeys, Error] {
     Ok(hmac_keys(read_jwks(text, jwk_hmac_usable)?))
 }
 
-fn b64url_string(b: Bytes) -> String {
-    let mut out = string.new()
-    std.base64.encode_url(mut out, b, false)
+fn sha256_b64url(s: String) -> String {
+    let digest = std.sha256.hash(string.as_bytes(s))
+    let mut out = string.with_capacity(43)
+    std.base64.encode_url(mut out, bytebuf.view_inline(digest, 0, 32), false)
     out
 }
 
-fn sha256_b64url(s: String) -> String {
-    let digest = std.sha256.hash(string.as_bytes(s))
-    let mut raw: Bytes = list.with_capacity(32)
-    let _ = bytebuf.append_inline(mut raw, digest, 0, 32)
-    b64url_string(raw)
-}
-
 fn canonical_rsa(e: String, n: String) -> String {
-    let mut out = string.from("{\"e\":")
-    std.json.push_quoted(mut out, e)
-    string.push(mut out, ",\"kty\":\"RSA\",\"n\":")
-    std.json.push_quoted(mut out, n)
-    string.push(mut out, "}")
+    let mut out = string.with_capacity(28 + string.byte_len(e) + string.byte_len(n))
+    string.push(mut out, "{\"e\":\"")
+    string.push(mut out, e)
+    string.push(mut out, "\",\"kty\":\"RSA\",\"n\":\"")
+    string.push(mut out, n)
+    string.push(mut out, "\"}")
     out
 }
 
 fn canonical_ec(crv: String, x: String, y: String) -> String {
-    let mut out = string.from("{\"crv\":")
+    let mut out = string.with_capacity(
+        35 + string.byte_len(crv) + string.byte_len(x) + string.byte_len(y),
+    )
+    string.push(mut out, "{\"crv\":")
     std.json.push_quoted(mut out, crv)
-    string.push(mut out, ",\"kty\":\"EC\",\"x\":")
-    std.json.push_quoted(mut out, x)
-    string.push(mut out, ",\"y\":")
-    std.json.push_quoted(mut out, y)
-    string.push(mut out, "}")
+    string.push(mut out, ",\"kty\":\"EC\",\"x\":\"")
+    string.push(mut out, x)
+    string.push(mut out, "\",\"y\":\"")
+    string.push(mut out, y)
+    string.push(mut out, "\"}")
     out
 }
 
 fn canonical_okp(crv: String, x: String) -> String {
-    let mut out = string.from("{\"crv\":")
+    let mut out = string.with_capacity(28 + string.byte_len(crv) + string.byte_len(x))
+    string.push(mut out, "{\"crv\":")
     std.json.push_quoted(mut out, crv)
-    string.push(mut out, ",\"kty\":\"OKP\",\"x\":")
-    std.json.push_quoted(mut out, x)
-    string.push(mut out, "}")
+    string.push(mut out, ",\"kty\":\"OKP\",\"x\":\"")
+    string.push(mut out, x)
+    string.push(mut out, "\"}")
     out
 }
 
 fn canonical_oct(k: String) -> String {
-    let mut out = string.from("{\"k\":")
-    std.json.push_quoted(mut out, k)
-    string.push(mut out, ",\"kty\":\"oct\"}")
+    let mut out = string.with_capacity(21 + string.byte_len(k))
+    string.push(mut out, "{\"k\":\"")
+    string.push(mut out, k)
+    string.push(mut out, "\",\"kty\":\"oct\"}")
     out
 }
 
@@ -1090,37 +1509,55 @@ pub fn canonical_jwk_json(jwk_json: String) -> Result[String, Error] {
         return Error(Malformed(Size))
     }
     let seen = decode_object(jwk_json, read_jwk_seen)?
-    if seen.dup {
+    let JwkSeen(
+        kty: kty_opt,
+        crv: crv_opt,
+        alg: _,
+        usage: _,
+        ops: _,
+        kid: _,
+        x: x_opt,
+        y: y_opt,
+        n: n_opt,
+        e: e_opt,
+        k: k_opt,
+        private: _,
+        dup: dup,
+        seen_bits: _,
+        extra_first: _,
+        extra_names: _,
+    ) = take seen
+    if dup {
         return Error(Malformed(Duplicate))
     }
-    let Some(kty) = view seen.kty else {
+    let Some(kty) = view kty_opt else {
         return Error(BadKey)
     }
     if kty == "RSA" {
-        let e = check_b64_member(seen.e)?
-        let n = check_b64_member(seen.n)?
+        let e = check_b64_member(take e_opt)?
+        let n = check_b64_member(take n_opt)?
         Ok(canonical_rsa(e, n))
     } else if kty == "EC" {
-        let Some(crv) = view seen.crv else {
+        let Some(crv) = view crv_opt else {
             return Error(BadKey)
         }
         if string.byte_len(crv) == 0 {
             return Error(BadKey)
         }
-        let x = check_b64_member(seen.x)?
-        let y = check_b64_member(seen.y)?
-        Ok(canonical_ec(clone(crv), x, y))
+        let x = check_b64_member(take x_opt)?
+        let y = check_b64_member(take y_opt)?
+        Ok(canonical_ec(crv, x, y))
     } else if kty == "OKP" {
-        let Some(crv) = view seen.crv else {
+        let Some(crv) = view crv_opt else {
             return Error(BadKey)
         }
         if string.byte_len(crv) == 0 {
             return Error(BadKey)
         }
-        let x = check_b64_member(seen.x)?
-        Ok(canonical_okp(clone(crv), x))
+        let x = check_b64_member(take x_opt)?
+        Ok(canonical_okp(crv, x))
     } else if kty == "oct" {
-        let k = check_b64_member(seen.k)?
+        let k = check_b64_member(take k_opt)?
         Ok(canonical_oct(k))
     } else {
         Error(UnsupportedKey)
@@ -1138,22 +1575,41 @@ pub fn thumbprint_jwk(jwk_json: String) -> Result[String, Error] {
 /// validated `PublicKey`.
 pub fn thumbprint_public(k: PublicKey) -> String {
     let canon = match view k.material {
-        EdPoint(x) => canonical_okp("Ed25519", b64url_string(x)),
-        EcP256Point(
-            pt,
-        ) => canonical_ec(
-            "P-256",
-            b64url_string(list.slice(pt, 1, 33)),
-            b64url_string(list.slice(pt, 33, 65)),
-        ),
-        EcP384Point(
-            pt,
-        ) => canonical_ec(
-            "P-384",
-            b64url_string(list.slice(pt, 1, 49)),
-            b64url_string(list.slice(pt, 49, 97)),
-        ),
-        RsaPublic(n, e) => canonical_rsa(b64url_string(e), b64url_string(n)),
+        EdPoint(x) => {
+            let mut out = string.with_capacity(80)
+            string.push(mut out, "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"")
+            std.base64.encode_url(mut out, x, false)
+            string.push(mut out, "\"}")
+            out
+        },
+        EcP256Point(pt) => {
+            let mut out = string.with_capacity(130)
+            string.push(mut out, "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"")
+            std.base64.encode_url(mut out, list.slice(pt, 1, 33), false)
+            string.push(mut out, "\",\"y\":\"")
+            std.base64.encode_url(mut out, list.slice(pt, 33, 65), false)
+            string.push(mut out, "\"}")
+            out
+        },
+        EcP384Point(pt) => {
+            let mut out = string.with_capacity(172)
+            string.push(mut out, "{\"crv\":\"P-384\",\"kty\":\"EC\",\"x\":\"")
+            std.base64.encode_url(mut out, list.slice(pt, 1, 49), false)
+            string.push(mut out, "\",\"y\":\"")
+            std.base64.encode_url(mut out, list.slice(pt, 49, 97), false)
+            string.push(mut out, "\"}")
+            out
+        },
+        RsaPublic(n, e) => {
+            let cap = 28 + (list.len(e) + list.len(n)) * 4 / 3 + 4
+            let mut out = string.with_capacity(cap)
+            string.push(mut out, "{\"e\":\"")
+            std.base64.encode_url(mut out, e, false)
+            string.push(mut out, "\",\"kty\":\"RSA\",\"n\":\"")
+            std.base64.encode_url(mut out, n, false)
+            string.push(mut out, "\"}")
+            out
+        },
     }
     sha256_b64url(canon)
 }
@@ -1161,5 +1617,9 @@ pub fn thumbprint_public(k: PublicKey) -> String {
 /// Computes the RFC 7638 SHA-256 JWK Thumbprint (unpadded base64url) of an
 /// `HmacKey`.
 pub fn thumbprint_hmac(k: HmacKey) -> String {
-    sha256_b64url(canonical_oct(b64url_string(k.key)))
+    let mut out = string.with_capacity(24 + list.len(k.key) * 4 / 3)
+    string.push(mut out, "{\"k\":\"")
+    std.base64.encode_url(mut out, k.key, false)
+    string.push(mut out, "\",\"kty\":\"oct\"}")
+    sha256_b64url(out)
 }
