@@ -12,7 +12,9 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [("laws/claims_laws.hirsel", "laws")],
         root_limit: Some(134217728),
-        grants: [],
+        grants: [
+            Secret(parameter: "key", source: File("test_key"), policy: "verify"),
+        ],
         runs: [],
     )),
 )
