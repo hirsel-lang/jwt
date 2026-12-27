@@ -20,8 +20,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-58019dfa
-      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+      seed: bootstrap-e53f1099
+      seed-sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
       required: |-
         hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
         hirsel.ai/jwt@1/laws/alg_none_and_algorithm_confusion_attacks
@@ -46,7 +46,13 @@ jobs:
         hirsel.ai/jwt@1/laws/every_cut_and_altered_character_is_refused
         hirsel.ai/jwt@1/laws/wycheproof_json_web_key_sets
         hirsel.ai/jwt@1/laws/wycheproof_json_web_signature
-      floors: '{".":23}'
+        hirsel.ai/jwt@1/jwk/p256_products_and_points
+        hirsel.ai/jwt@1/jwk/p384_products_and_points
+        hirsel.ai/jwt@1/laws/duplicate_protected_names_after_json_decoding
+        hirsel.ai/jwt@1/laws/jwk_duplicate_names_precede_private_key_rejection
+        hirsel.ai/jwt@1/laws/key_selection_across_set_sizes_and_filtered_positions
+        hirsel.ai/jwt@1/laws/registered_and_custom_claim_names_are_distinct
+      floors: '{".":29}'
       corpus: |-
         . --exact hirsel.ai/jwt@1/laws/rfc7520_compact_signatures
       corpus-required: |-
