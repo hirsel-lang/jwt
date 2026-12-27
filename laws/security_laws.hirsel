@@ -312,7 +312,13 @@ fn corpus_class(e: jwk.Error) -> String {
         jwk.NotYetValid => "not-yet-valid",
         jwk.Mismatch(_) => "mismatch",
         jwk.MissingClaim(_) => "missing",
-        _ => "other",
+        jwk.WrongKey
+            | jwk.NoKey
+            | jwk.AmbiguousKey
+            | jwk.BadKey
+            | jwk.UnsupportedKey
+            | jwk.PrivateKey
+            | jwk.KeyTooShort => "other",
     }
 }
 

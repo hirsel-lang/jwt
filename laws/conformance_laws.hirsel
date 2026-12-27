@@ -41,7 +41,31 @@ fn error_class(e: jwk.Error) -> String {
         jwk.BadSignature => "signature",
         jwk.UnsupportedAlg => "alg",
         jwk.Malformed(jwk.Encoding) => "encoding",
-        _ => "refused",
+        jwk.Malformed(
+            jwk.Size
+                | jwk.Segments
+                | jwk.Encoding
+                | jwk.Utf8
+                | jwk.Json
+                | jwk.NotObject
+                | jwk.Duplicate
+                | jwk.MissingAlg
+                | jwk.InvalidClaim,
+        )
+            | jwk.UnsupportedAlg
+            | jwk.UnsupportedCrit
+            | jwk.WrongKey
+            | jwk.BadSignature
+            | jwk.Expired
+            | jwk.NotYetValid
+            | jwk.Mismatch(..)
+            | jwk.MissingClaim(..)
+            | jwk.NoKey
+            | jwk.AmbiguousKey
+            | jwk.BadKey
+            | jwk.UnsupportedKey
+            | jwk.PrivateKey
+            | jwk.KeyTooShort => "refused",
     }
 }
 
@@ -120,7 +144,33 @@ fn under_set(set: String, token: String) -> String {
     match take result {
         // These payloads are not claims objects, so a good signature stops there.
         Ok(_) | Error(jwk.Malformed(jwk.NotObject)) => "valid",
-        Error(_) => "invalid",
+        Error(
+            jwk.Malformed(
+                jwk.Size
+                    | jwk.Segments
+                    | jwk.Encoding
+                    | jwk.Utf8
+                    | jwk.Json
+                    | jwk.NotObject
+                    | jwk.Duplicate
+                    | jwk.MissingAlg
+                    | jwk.InvalidClaim,
+            )
+                | jwk.UnsupportedAlg
+                | jwk.UnsupportedCrit
+                | jwk.WrongKey
+                | jwk.BadSignature
+                | jwk.Expired
+                | jwk.NotYetValid
+                | jwk.Mismatch(..)
+                | jwk.MissingClaim(..)
+                | jwk.NoKey
+                | jwk.AmbiguousKey
+                | jwk.BadKey
+                | jwk.UnsupportedKey
+                | jwk.PrivateKey
+                | jwk.KeyTooShort,
+        ) => "invalid",
     }
 }
 

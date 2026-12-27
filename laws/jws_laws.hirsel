@@ -332,7 +332,24 @@ fn rfc7520_compact_signatures() -> Result[(), ()] {
     ] {
         match jws.peek_header(token) {
             Error(jwk.UnsupportedAlg) => (),
-            _ => fail("RFC 7520 4.2/4.3"),
+            Ok(..)
+                | Error(
+                    jwk.Malformed(..)
+                        | jwk.UnsupportedAlg
+                        | jwk.UnsupportedCrit
+                        | jwk.WrongKey
+                        | jwk.BadSignature
+                        | jwk.Expired
+                        | jwk.NotYetValid
+                        | jwk.Mismatch(..)
+                        | jwk.MissingClaim(..)
+                        | jwk.NoKey
+                        | jwk.AmbiguousKey
+                        | jwk.BadKey
+                        | jwk.UnsupportedKey
+                        | jwk.PrivateKey
+                        | jwk.KeyTooShort,
+                ) => fail("RFC 7520 4.2/4.3"),
         }
     }
     let mac = result
@@ -355,7 +372,24 @@ fn rfc7520_compact_signatures() -> Result[(), ()] {
         mac,
     ) {
         Error(jwk.BadSignature) => (),
-        _ => fail("detached content is not an empty payload"),
+        Ok(..)
+            | Error(
+                jwk.Malformed(..)
+                    | jwk.UnsupportedAlg
+                    | jwk.UnsupportedCrit
+                    | jwk.WrongKey
+                    | jwk.BadSignature
+                    | jwk.Expired
+                    | jwk.NotYetValid
+                    | jwk.Mismatch(..)
+                    | jwk.MissingClaim(..)
+                    | jwk.NoKey
+                    | jwk.AmbiguousKey
+                    | jwk.BadKey
+                    | jwk.UnsupportedKey
+                    | jwk.PrivateKey
+                    | jwk.KeyTooShort,
+            ) => fail("detached content is not an empty payload"),
     }
     Ok(())
 }

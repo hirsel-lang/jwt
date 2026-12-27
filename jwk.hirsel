@@ -165,7 +165,7 @@ pub fn hmac_min_key_len(a: Alg) -> Option[u64] noalloc {
         Hs256 => Some(32),
         Hs384 => Some(48),
         Hs512 => Some(64),
-        _ => None,
+        EdDsa | Es256 | Es384 | Rs256 | Ps256 => None,
     }
 }
 
@@ -630,7 +630,7 @@ pkg fn verify_public_bytes(
                 match alg {
                     Rs256 => rsa.verify_pkcs1_sha256(n, e, signing_input, signature),
                     Ps256 => rsa.verify_pss_sha256(n, e, signing_input, signature),
-                    _ => false,
+                    Hs256 | Hs384 | Hs512 | EdDsa | Es256 | Es384 => false,
                 }
             },
         },
@@ -664,7 +664,7 @@ pkg fn sign_hmac_bytes(k: HmacKey, alg: Alg, signing_input: Bytes) -> Result[Byt
             let _ = bytebuf.append_inline(mut out, tag, 0, 64)
             Ok(take out)
         },
-        _ => Error(WrongKey),
+        EdDsa | Es256 | Es384 | Rs256 | Ps256 => Error(WrongKey),
     }
 }
 
@@ -696,7 +696,7 @@ pkg fn append_hmac_b64url(k: HmacKey, alg: Alg, from: u64, mut out: String) -> R
             std.base64.encode_url(mut out, bytebuf.view_inline(tag, 0, 64), false)
             Ok(64)
         },
-        _ => Error(WrongKey),
+        EdDsa | Es256 | Es384 | Rs256 | Ps256 => Error(WrongKey),
     }
 }
 
@@ -726,7 +726,7 @@ pkg fn verify_hmac_bytes(
             let tag = std.hmac.sha512(k.key, signing_input)
             Ok(std.hmac.equal(bytebuf.view_inline(tag, 0, 64), signature))
         },
-        _ => Error(WrongKey),
+        EdDsa | Es256 | Es384 | Rs256 | Ps256 => Error(WrongKey),
     }
 }
 
@@ -1259,7 +1259,7 @@ fn jwk_public_key(take j: JwkSeen, pin: Option[Alg]) -> Result[Option[PublicKey]
     }
     match pin {
         Some(a) if alg_family(a) != material_family(material) => return Error(BadKey),
-        _ => {},
+        None | Some(..) => {},
     }
     Ok(Some(PublicKey(material: take material, alg: pin, kid: take kid, usage: take usage)))
 }
