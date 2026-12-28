@@ -1095,55 +1095,65 @@ fn check_key_ops(usage: Option[String], ops: List[String]) -> Result[(), Error] 
     let mut extra_names: Option[std.set.Set[String]] = None
     let mut dup = false
     for op in ops {
-        let bit: u8 = if op == "verify" {
-            if enc {
-                return Error(BadKey)
-            }
-            1u8
-        } else if op == "sign" {
-            if enc {
-                return Error(BadKey)
-            }
-            2u8
-        } else if op == "encrypt" {
-            if sig {
-                return Error(BadKey)
-            }
-            4u8
-        } else if op == "decrypt" {
-            if sig {
-                return Error(BadKey)
-            }
-            8u8
-        } else if op == "wrapKey" {
-            if sig {
-                return Error(BadKey)
-            }
-            16u8
-        } else if op == "unwrapKey" {
-            if sig {
-                return Error(BadKey)
-            }
-            32u8
-        } else if op == "deriveKey" {
-            if sig {
-                return Error(BadKey)
-            }
-            64u8
-        } else if op == "deriveBits" {
-            if sig {
-                return Error(BadKey)
-            }
-            128u8
-        } else {
-            if sig || enc {
-                return Error(BadKey)
-            }
-            record_extra_name(mut extra_first, mut extra_names, mut dup, op)
-            if dup {
-                return Error(BadKey)
-            }
-            0u8
+        let bit: u8 = match op {
+            "verify" => {
+                if enc {
+                    return Error(BadKey)
+                }
+                1u8
+            },
+            "sign" => {
+                if enc {
+                    return Error(BadKey)
+                }
+                2u8
+            },
+            "encrypt" => {
+                if sig {
+                    return Error(BadKey)
+                }
+                4u8
+            },
+            "decrypt" => {
+                if sig {
+                    return Error(BadKey)
+                }
+                8u8
+            },
+            "wrapKey" => {
+                if sig {
+                    return Error(BadKey)
+                }
+                16u8
+            },
+            "unwrapKey" => {
+                if sig {
+                    return Error(BadKey)
+                }
+                32u8
+            },
+            "deriveKey" => {
+                if sig {
+                    return Error(BadKey)
+                }
+                64u8
+            },
+            "deriveBits" => {
+                if sig {
+                    return Error(BadKey)
+                }
+                128u8
+            },
+            _ => {
+                if sig || enc {
+                    return Error(BadKey)
+                }
+                record_extra_name(mut extra_first, mut extra_names, mut dup, op)
+                if dup {
+                    return Error(BadKey)
+                }
+                0u8
+            },
         }
         if bit != 0 {
             if (seen_bits & bit) != 0 {
@@ -1533,34 +1543,38 @@ pub fn canonical_jwk_json(jwk_json: String) -> Result[String, Error] {
     let Some(kty) = view kty_opt else {
         return Error(BadKey)
     }
-    if kty == "RSA" {
-        let e = check_b64_member(take e_opt)?
-        let n = check_b64_member(take n_opt)?
-        Ok(canonical_rsa(e, n))
-    } else if kty == "EC" {
-        let Some(crv) = view crv_opt else {
-            return Error(BadKey)
-        }
-        if string.byte_len(crv) == 0 {
-            return Error(BadKey)
-        }
-        let x = check_b64_member(take x_opt)?
-        let y = check_b64_member(take y_opt)?
-        Ok(canonical_ec(crv, x, y))
-    } else if kty == "OKP" {
-        let Some(crv) = view crv_opt else {
-            return Error(BadKey)
-        }
-        if string.byte_len(crv) == 0 {
-            return Error(BadKey)
-        }
-        let x = check_b64_member(take x_opt)?
-        Ok(canonical_okp(crv, x))
-    } else if kty == "oct" {
-        let k = check_b64_member(take k_opt)?
-        Ok(canonical_oct(k))
-    } else {
-        Error(UnsupportedKey)
+    match kty {
+        "RSA" => {
+            let e = check_b64_member(take e_opt)?
+            let n = check_b64_member(take n_opt)?
+            Ok(canonical_rsa(e, n))
+        },
+        "EC" => {
+            let Some(crv) = view crv_opt else {
+                return Error(BadKey)
+            }
+            if string.byte_len(crv) == 0 {
+                return Error(BadKey)
+            }
+            let x = check_b64_member(take x_opt)?
+            let y = check_b64_member(take y_opt)?
+            Ok(canonical_ec(crv, x, y))
+        },
+        "OKP" => {
+            let Some(crv) = view crv_opt else {
+                return Error(BadKey)
+            }
+            if string.byte_len(crv) == 0 {
+                return Error(BadKey)
+            }
+            let x = check_b64_member(take x_opt)?
+            Ok(canonical_okp(crv, x))
+        },
+        "oct" => {
+            let k = check_b64_member(take k_opt)?
+            Ok(canonical_oct(k))
+        },
+        _ => Error(UnsupportedKey),
     }
 }
 
